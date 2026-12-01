@@ -143,9 +143,11 @@ def ensure_schema_compatibility():
             students_count NUMERIC(14,2) DEFAULT 0.0,
             drinking_water_litres NUMERIC(14,2) DEFAULT 0.0,
             drinking_water_cost NUMERIC(14,2) DEFAULT 0.0,
+            remarks TEXT DEFAULT '',
             updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
         """,
+        "ALTER TABLE food_power_water_entries ADD COLUMN IF NOT EXISTS remarks TEXT DEFAULT '';",
         """
         CREATE TABLE IF NOT EXISTS audit_non_academic_reports (
             id SERIAL PRIMARY KEY,
@@ -304,7 +306,13 @@ def ensure_schema_compatibility():
             updated_date DATE NOT NULL DEFAULT CURRENT_DATE,
             updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
-        """
+        """,
+        "ALTER TABLE hostel_daily_institute_occupancy ADD COLUMN IF NOT EXISTS remarks TEXT DEFAULT '';",
+        "ALTER TABLE hostel_daily_bed_summary ADD COLUMN IF NOT EXISTS remarks TEXT DEFAULT '';",
+        "ALTER TABLE transport_census_kpm ADD COLUMN IF NOT EXISTS custom_metrics JSONB DEFAULT '{}'::jsonb;",
+        "ALTER TABLE transport_census_rps ADD COLUMN IF NOT EXISTS custom_metrics JSONB DEFAULT '{}'::jsonb;",
+        "ALTER TABLE transport_census_university ADD COLUMN IF NOT EXISTS custom_metrics JSONB DEFAULT '{}'::jsonb;",
+        "ALTER TABLE transport_census_common ADD COLUMN IF NOT EXISTS custom_metrics JSONB DEFAULT '{}'::jsonb;"
     ]
     for stmt in stmts:
         try:
@@ -677,18 +685,14 @@ def create_period(req: PeriodCreate):
                 ON CONFLICT (period_id, branch) DO NOTHING;
                 """, (new_period["id"], req.clone_from_period_id))
 
-                db.execute_commit("""
-                INSERT INTO transport_vehicle_entries (
-                    period_id, branch, vehicle_no, make, model, display_order, remarks,
-                    fuel_expenses, fc_cost, statutory_cost, repair_maintenance, parking_fastag,
-                    employee_cost, other_cost, total_expenses, diesel_litres, km_run, mileage
-                )
-                SELECT %s, branch, vehicle_no, make, model, display_order, remarks,
-                    0.0, 0.0, 0.0, 0.0, 0.0,
-                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0
-                FROM transport_vehicle_entries WHERE period_id = %s
-                ON CONFLICT DO NOTHING;
-                """, (new_period["id"], req.clone_from_period_id))
+                conn = db.get_db_connection()
+                try:
+                    with conn.cursor() as cur:
+                        for b_name in ["Common", "RPS", "KPM", "University"]:
+                            _clone_transport_vehicles_to_period(cur, req.clone_from_period_id, new_period["id"], b_name)
+                    conn.commit()
+                finally:
+                    db.release_db_connection(conn)
         elif mod == "transport":
             # Distinct baseline initialization: if req.branch is specified (e.g. 'KPM'), ONLY initialize for that branch!
             target_branch = req.branch if (req.branch and req.branch != "all") else None
@@ -767,27 +771,50 @@ def create_period(req: PeriodCreate):
                     b_data["incidents"], f"{b_name} fleet metrics"
                 ))
 
-            # Clone vehicle fleet roster for target branches from latest existing transport period
-            latest_t_period = db.execute_query(
-                "SELECT id FROM billing_periods WHERE module = 'transport' AND id != %s ORDER BY start_date DESC LIMIT 1;",
-                (new_period["id"],),
-                fetch_all=False
-            )
-            if latest_t_period:
-                template_p_id = latest_t_period["id"]
-                for b_name in branches_to_seed:
-                    db.execute_commit("""
-                        INSERT INTO transport_vehicle_entries (
-                            period_id, branch, vehicle_no, make, model, display_order, remarks,
-                            fuel_expenses, fc_cost, statutory_cost, repair_maintenance, parking_fastag,
-                            employee_cost, other_cost, total_expenses, diesel_litres, km_run, mileage
+            # Clone each fleet's full vehicle roster (including any newly added buses) from its latest existing period
+            conn = db.get_db_connection()
+            try:
+                with conn.cursor() as cur:
+                    for b_name in branches_to_seed:
+                        cur.execute(
+                            """
+                            SELECT bp.id
+                            FROM billing_periods bp
+                            WHERE bp.module = 'transport'
+                              AND bp.id != %s
+                              AND (bp.branch = 'all' OR bp.branch IS NULL OR LOWER(bp.branch) = LOWER(%s))
+                              AND EXISTS (
+                                  SELECT 1 FROM transport_vehicle_entries tve
+                                  WHERE tve.period_id = bp.id AND LOWER(tve.branch) = LOWER(%s)
+                              )
+                            ORDER BY bp.start_date DESC, bp.id DESC
+                            LIMIT 1;
+                            """,
+                            (new_period["id"], b_name, b_name),
                         )
-                        SELECT %s, branch, vehicle_no, make, model, display_order, remarks,
-                            0.0, 0.0, 0.0, 0.0, 0.0,
-                            0.0, 0.0, 0.0, 0.0, 0.0, 0.0
-                        FROM transport_vehicle_entries WHERE period_id = %s AND branch = %s
-                        ON CONFLICT DO NOTHING;
-                    """, (new_period["id"], template_p_id, b_name))
+                        src = cur.fetchone()
+                        if not src:
+                            cur.execute(
+                                """
+                                SELECT bp.id
+                                FROM billing_periods bp
+                                WHERE bp.module = 'transport'
+                                  AND bp.id != %s
+                                  AND EXISTS (
+                                      SELECT 1 FROM transport_vehicle_entries tve
+                                      WHERE tve.period_id = bp.id AND LOWER(tve.branch) = LOWER(%s)
+                                  )
+                                ORDER BY bp.start_date DESC, bp.id DESC
+                                LIMIT 1;
+                                """,
+                                (new_period["id"], b_name),
+                            )
+                            src = cur.fetchone()
+                        if src:
+                            _clone_transport_vehicles_to_period(cur, src[0], new_period["id"], b_name)
+                conn.commit()
+            finally:
+                db.release_db_connection(conn)
 
             # Initialize monthly expense entries for target branches
             for b_name in branches_to_seed:
@@ -1105,6 +1132,7 @@ def get_food_power_water():
                 "students_count": float(r["students_count"] or 0.0),
                 "drinking_water_litres": float(r["drinking_water_litres"] or 0.0),
                 "drinking_water_cost": float(r["drinking_water_cost"] or 0.0),
+                "remarks": str(r.get("remarks") or ""),
             }
         return {"status": "success", "entries": entries}
     except Exception as e:
@@ -1142,9 +1170,9 @@ def save_food_power_water(req: Dict[str, Any]):
                     INSERT INTO food_power_water_entries (
                         period_id, power_units, power_cost, students_staff_count,
                         normal_water_litres, normal_water_cost, students_count,
-                        drinking_water_litres, drinking_water_cost, updated_at
+                        drinking_water_litres, drinking_water_cost, remarks, updated_at
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
                     ON CONFLICT (period_id) DO UPDATE SET
                         power_units = EXCLUDED.power_units,
                         power_cost = EXCLUDED.power_cost,
@@ -1154,6 +1182,7 @@ def save_food_power_water(req: Dict[str, Any]):
                         students_count = EXCLUDED.students_count,
                         drinking_water_litres = EXCLUDED.drinking_water_litres,
                         drinking_water_cost = EXCLUDED.drinking_water_cost,
+                        remarks = EXCLUDED.remarks,
                         updated_at = CURRENT_TIMESTAMP;
                     """,
                     (
@@ -1166,6 +1195,7 @@ def save_food_power_water(req: Dict[str, Any]):
                         float(req.get("students_count") or 0.0),
                         float(req.get("drinking_water_litres") or 0.0),
                         float(req.get("drinking_water_cost") or 0.0),
+                        str(req.get("remarks") or "").strip(),
                     ),
                 )
                 conn.commit()
@@ -3306,26 +3336,34 @@ def reorder_cctv_parameters(req: ReorderParametersRequest):
 # -------------------------------------------------------------
 # CCTV MONTHLY ENTRIES CRUD ENDPOINTS
 # -------------------------------------------------------------
+def _unpack_row_with_custom_metrics(row: Dict[str, Any]) -> Dict[str, Any]:
+    clean = {
+        k: (float(v) if isinstance(v, (int, float, Decimal)) and not isinstance(v, bool) else v)
+        for k, v in row.items()
+    }
+    c_metrics = row.get("custom_metrics") or {}
+    if isinstance(c_metrics, str):
+        try:
+            c_metrics = json.loads(c_metrics)
+        except Exception:
+            c_metrics = {}
+    if isinstance(c_metrics, dict):
+        for ck, cv in c_metrics.items():
+            if ck not in clean:
+                clean[ck] = cv
+    return clean
+
+
 @app.get("/api/cctv/entries")
 def get_cctv_entries(period_id: Optional[int] = None):
     try:
         if period_id is not None:
             row = db.execute_query("SELECT * FROM cctv_monthly_entries WHERE period_id = %s;", (period_id,), fetch_all=False)
-            clean = {}
-            if row:
-                clean = {
-                    k: (float(v) if isinstance(v, (int, float, Decimal)) and not isinstance(v, bool) else v)
-                    for k, v in row.items()
-                }
+            clean = _unpack_row_with_custom_metrics(row) if row else {}
             return {"status": "success", "period_id": period_id, "data": clean}
 
         rows = db.execute_query("SELECT * FROM cctv_monthly_entries ORDER BY period_id ASC;")
-        res = []
-        for r in rows:
-            res.append({
-                k: (float(v) if isinstance(v, (int, float, Decimal)) and not isinstance(v, bool) else v)
-                for k, v in r.items()
-            })
+        res = [_unpack_row_with_custom_metrics(r) for r in rows]
         return {"status": "success", "data": res}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -3395,6 +3433,11 @@ def save_cctv_entry(req: Dict[str, Any]):
         custom_metrics = req.get("custom_metrics") or {}
         if not isinstance(custom_metrics, dict):
             custom_metrics = {}
+        else:
+            custom_metrics = dict(custom_metrics)
+        for k, v in req.items():
+            if isinstance(k, str) and (k.startswith("remark_") or k.startswith("param_") or k.startswith("custom_")):
+                custom_metrics[k] = v
 
         conn = db.get_db_connection()
         try:
@@ -3475,12 +3518,7 @@ def save_cctv_entry(req: Dict[str, Any]):
                     (period_id,),
                     fetch_all=False
                 )
-                clean = {}
-                if row:
-                    clean = {
-                        k: (float(v) if isinstance(v, (int, float, Decimal)) and not isinstance(v, bool) else v)
-                        for k, v in row.items()
-                    }
+                clean = _unpack_row_with_custom_metrics(row) if row else {}
                 return {
                     "status": "success",
                     "message": f"CCTV monthly entry saved successfully for period {period_id}",
@@ -3610,7 +3648,7 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
     if isinstance(hc.get("custom_metrics"), dict):
         custom_metrics_dict.update(hc["custom_metrics"])
     for k, v in hc.items():
-        if k.startswith("budget_") or k.startswith("sanctioned_") or k.startswith("limit_") or k.startswith("param_") or k.startswith("custom_"):
+        if k.startswith("budget_") or k.startswith("sanctioned_") or k.startswith("limit_") or k.startswith("param_") or k.startswith("custom_") or k.startswith("remark_"):
             custom_metrics_dict[k] = v
     custom_metrics_json = json.dumps(custom_metrics_dict)
 
@@ -3854,6 +3892,22 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
 
     remarks = str(tc.get("remarks") if "remarks" in tc else existing.get("remarks", ""))
 
+    existing_custom = existing.get("custom_metrics") or {}
+    if isinstance(existing_custom, str):
+        try:
+            existing_custom = json.loads(existing_custom)
+        except Exception:
+            existing_custom = {}
+    if not isinstance(existing_custom, dict):
+        existing_custom = {}
+    custom_metrics_dict = dict(existing_custom)
+    if isinstance(tc.get("custom_metrics"), dict):
+        custom_metrics_dict.update(tc["custom_metrics"])
+    for k, v in tc.items():
+        if isinstance(k, str) and (k.startswith("remark_") or k.startswith("param_") or k.startswith("custom_")):
+            custom_metrics_dict[k] = v
+    custom_metrics_json = json.dumps(custom_metrics_dict)
+
     tc_sql = """
     INSERT INTO transport_census_entries (
         period_id, branch, vehicles_count, passengers_count, students_count, staff_count,
@@ -3867,7 +3921,7 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
         quality_issues_received, quality_issues_closed, quality_issues_open,
         statutory_compliance, incidents_count,
         per_student_cost_expenses, per_student_fee_year, demand_per_km_day, km_per_veh_day,
-        fuel_cost_per_km, diesel_per_100km, remarks
+        fuel_cost_per_km, diesel_per_100km, remarks, custom_metrics
     ) VALUES (
         %s, %s, %s, %s, %s, %s,
         %s, %s, %s, %s, %s,
@@ -3880,7 +3934,7 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
         %s, %s, %s,
         %s, %s,
         %s, %s, %s, %s,
-        %s, %s, %s
+        %s, %s, %s, %s
     )
     ON CONFLICT (period_id, branch) DO UPDATE SET
         vehicles_count = EXCLUDED.vehicles_count,
@@ -3929,7 +3983,8 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
         km_per_veh_day = EXCLUDED.km_per_veh_day,
         fuel_cost_per_km = EXCLUDED.fuel_cost_per_km,
         diesel_per_100km = EXCLUDED.diesel_per_100km,
-        remarks = EXCLUDED.remarks;
+        remarks = EXCLUDED.remarks,
+        custom_metrics = CASE WHEN EXCLUDED.custom_metrics IS NOT NULL AND EXCLUDED.custom_metrics::text != '{}' THEN EXCLUDED.custom_metrics ELSE transport_census_entries.custom_metrics END;
     """
     cur.execute(tc_sql, (
         period_id, b_val, vehicles_count, passengers_count, students_count, staff_count,
@@ -3943,7 +3998,7 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
         quality_issues_received, quality_issues_closed, quality_issues_open,
         statutory_compliance, incidents_count,
         per_student_cost_expenses, per_student_fee_year, demand_per_km_day, km_per_veh_day,
-        fuel_cost_per_km, diesel_per_100km, remarks
+        fuel_cost_per_km, diesel_per_100km, remarks, custom_metrics_json
     ))
     sync_fleet_census(cur, period_id, b_val)
 
@@ -4062,7 +4117,7 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
     if isinstance(hc.get("custom_metrics"), dict):
         custom_metrics_dict.update(hc["custom_metrics"])
     for k, v in hc.items():
-        if k.startswith("budget_") or k.startswith("sanctioned_") or k.startswith("limit_") or k.startswith("param_") or k.startswith("custom_"):
+        if k.startswith("budget_") or k.startswith("sanctioned_") or k.startswith("limit_") or k.startswith("param_") or k.startswith("custom_") or k.startswith("remark_"):
             custom_metrics_dict[k] = v
     custom_metrics_json = json.dumps(custom_metrics_dict)
 
@@ -4306,6 +4361,22 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
 
     remarks = str(tc.get("remarks") if "remarks" in tc else existing.get("remarks", ""))
 
+    existing_custom = existing.get("custom_metrics") or {}
+    if isinstance(existing_custom, str):
+        try:
+            existing_custom = json.loads(existing_custom)
+        except Exception:
+            existing_custom = {}
+    if not isinstance(existing_custom, dict):
+        existing_custom = {}
+    custom_metrics_dict = dict(existing_custom)
+    if isinstance(tc.get("custom_metrics"), dict):
+        custom_metrics_dict.update(tc["custom_metrics"])
+    for k, v in tc.items():
+        if isinstance(k, str) and (k.startswith("remark_") or k.startswith("param_") or k.startswith("custom_")):
+            custom_metrics_dict[k] = v
+    custom_metrics_json = json.dumps(custom_metrics_dict)
+
     tc_sql = """
     INSERT INTO transport_census_entries (
         period_id, branch, vehicles_count, passengers_count, students_count, staff_count,
@@ -4319,7 +4390,7 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
         quality_issues_received, quality_issues_closed, quality_issues_open,
         statutory_compliance, incidents_count,
         per_student_cost_expenses, per_student_fee_year, demand_per_km_day, km_per_veh_day,
-        fuel_cost_per_km, diesel_per_100km, remarks
+        fuel_cost_per_km, diesel_per_100km, remarks, custom_metrics
     ) VALUES (
         %s, %s, %s, %s, %s, %s,
         %s, %s, %s, %s, %s,
@@ -4332,7 +4403,7 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
         %s, %s, %s,
         %s, %s,
         %s, %s, %s, %s,
-        %s, %s, %s
+        %s, %s, %s, %s
     )
     ON CONFLICT (period_id, branch) DO UPDATE SET
         vehicles_count = EXCLUDED.vehicles_count,
@@ -4381,7 +4452,8 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
         km_per_veh_day = EXCLUDED.km_per_veh_day,
         fuel_cost_per_km = EXCLUDED.fuel_cost_per_km,
         diesel_per_100km = EXCLUDED.diesel_per_100km,
-        remarks = EXCLUDED.remarks;
+        remarks = EXCLUDED.remarks,
+        custom_metrics = CASE WHEN EXCLUDED.custom_metrics IS NOT NULL AND EXCLUDED.custom_metrics::text != '{}' THEN EXCLUDED.custom_metrics ELSE transport_census_entries.custom_metrics END;
     """
     cur.execute(tc_sql, (
         period_id, b_val, vehicles_count, passengers_count, students_count, staff_count,
@@ -4395,7 +4467,7 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
         quality_issues_received, quality_issues_closed, quality_issues_open,
         statutory_compliance, incidents_count,
         per_student_cost_expenses, per_student_fee_year, demand_per_km_day, km_per_veh_day,
-        fuel_cost_per_km, diesel_per_100km, remarks
+        fuel_cost_per_km, diesel_per_100km, remarks, custom_metrics_json
     ))
     sync_fleet_census(cur, period_id, b_val)
 
@@ -4656,11 +4728,11 @@ def save_hostel_census_bulk(req: Dict[str, Any]):
 
 def _build_hostel_daily_occupancy_payload():
     inst_rows = db.execute_query(
-        "SELECT id, s_no, institute, boys, girls, updated_date, updated_at FROM hostel_daily_institute_occupancy ORDER BY s_no, id;",
+        "SELECT id, s_no, institute, boys, girls, remarks, updated_date, updated_at FROM hostel_daily_institute_occupancy ORDER BY s_no, id;",
         fetch_all=True
     ) or []
     bed_rows = db.execute_query(
-        "SELECT id, s_no, metric_key, metric_label, boys, girls, updated_date, updated_at FROM hostel_daily_bed_summary ORDER BY s_no, id;",
+        "SELECT id, s_no, metric_key, metric_label, boys, girls, remarks, updated_date, updated_at FROM hostel_daily_bed_summary ORDER BY s_no, id;",
         fetch_all=True
     ) or []
 
@@ -4682,6 +4754,7 @@ def _build_hostel_daily_occupancy_payload():
             "girls": g,
             "total": t,
             "pct": pct,
+            "remarks": str(r.get("remarks") or ""),
             "updated_date": str(r.get("updated_date") or ""),
             "updated_at": str(r.get("updated_at") or ""),
         })
@@ -4701,6 +4774,7 @@ def _build_hostel_daily_occupancy_payload():
             "boys": b,
             "girls": g,
             "total": b + g,
+            "remarks": str(r.get("remarks") or ""),
             "updated_date": str(r.get("updated_date") or ""),
             "updated_at": str(r.get("updated_at") or ""),
         })
@@ -4783,18 +4857,20 @@ def save_hostel_daily_occupancy(req: Dict[str, Any]):
                         boys = int(float(item.get("boys") or 0))
                         girls = int(float(item.get("girls") or 0))
                         s_no = int(item.get("s_no") or idx)
+                        item_remarks = str(item.get("remarks") or "").strip()
                         cur.execute(
                             """
-                            INSERT INTO hostel_daily_institute_occupancy (s_no, institute, boys, girls, updated_date, updated_at)
-                            VALUES (%s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                            INSERT INTO hostel_daily_institute_occupancy (s_no, institute, boys, girls, remarks, updated_date, updated_at)
+                            VALUES (%s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
                             ON CONFLICT (institute) DO UPDATE SET
                                 s_no = EXCLUDED.s_no,
                                 boys = EXCLUDED.boys,
                                 girls = EXCLUDED.girls,
+                                remarks = EXCLUDED.remarks,
                                 updated_date = EXCLUDED.updated_date,
                                 updated_at = CURRENT_TIMESTAMP;
                             """,
-                            (s_no, inst_name, boys, girls, updated_date),
+                            (s_no, inst_name, boys, girls, item_remarks, updated_date),
                         )
 
                 if isinstance(bed_summary, list) and len(bed_summary) > 0:
@@ -4806,19 +4882,21 @@ def save_hostel_daily_occupancy(req: Dict[str, Any]):
                         boys = int(float(item.get("boys") or 0))
                         girls = int(float(item.get("girls") or 0))
                         s_no = int(item.get("s_no") or idx)
+                        item_remarks = str(item.get("remarks") or "").strip()
                         cur.execute(
                             """
-                            INSERT INTO hostel_daily_bed_summary (s_no, metric_key, metric_label, boys, girls, updated_date, updated_at)
-                            VALUES (%s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                            INSERT INTO hostel_daily_bed_summary (s_no, metric_key, metric_label, boys, girls, remarks, updated_date, updated_at)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
                             ON CONFLICT (metric_key) DO UPDATE SET
                                 s_no = EXCLUDED.s_no,
                                 metric_label = EXCLUDED.metric_label,
                                 boys = EXCLUDED.boys,
                                 girls = EXCLUDED.girls,
+                                remarks = EXCLUDED.remarks,
                                 updated_date = EXCLUDED.updated_date,
                                 updated_at = CURRENT_TIMESTAMP;
                             """,
-                            (s_no, m_key, m_label, boys, girls, updated_date),
+                            (s_no, m_key, m_label, boys, girls, item_remarks, updated_date),
                         )
                 conn.commit()
         except Exception:
@@ -5240,6 +5318,49 @@ def sync_fleet_vehicles(cur, period_id: int, branch: Optional[str]):
             f"INSERT INTO {tbl} SELECT * FROM transport_vehicle_entries WHERE period_id = %s AND LOWER(branch) = LOWER(%s);",
             (period_id, branch or "Common")
         )
+
+
+def _norm_vehicle_key(vehicle_no: Optional[str]) -> str:
+    return "".join(str(vehicle_no or "").strip().upper().split())
+
+
+def _clone_transport_vehicles_to_period(cur, source_period_id: int, target_period_id: int, branch: str) -> int:
+    """Clones a branch's full vehicle roster (zeroed monthly metrics) and syncs per-fleet vehicle & census tables."""
+    cur.execute(
+        """
+        INSERT INTO transport_vehicle_entries (
+            period_id, branch, vehicle_no, make, model, display_order, remarks,
+            fuel_expenses, fc_cost, statutory_cost, repair_maintenance, parking_fastag,
+            cctv_replacement, employee_cost, other_cost, total_expenses, diesel_litres, km_run, mileage
+        )
+        SELECT %s, %s, vehicle_no, make, model, display_order, remarks,
+            0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+        FROM transport_vehicle_entries
+        WHERE period_id = %s AND LOWER(branch) = LOWER(%s)
+        ORDER BY display_order, id
+        ON CONFLICT DO NOTHING;
+        """,
+        (target_period_id, branch, source_period_id, branch),
+    )
+    sync_fleet_vehicles(cur, target_period_id, branch)
+    cur.execute(
+        "SELECT COUNT(*) FROM transport_vehicle_entries WHERE period_id = %s AND LOWER(branch) = LOWER(%s);",
+        (target_period_id, branch),
+    )
+    row = cur.fetchone()
+    cnt = int(row[0] or 0) if row else 0
+    if cnt > 0:
+        cur.execute(
+            """
+            UPDATE transport_census_entries
+            SET vehicles_count = %s
+            WHERE period_id = %s AND LOWER(branch) = LOWER(%s);
+            """,
+            (f"{cnt} Buses", target_period_id, branch),
+        )
+        sync_fleet_census(cur, target_period_id, branch)
+    return cnt
 
 
 def sync_fleet_expenses(cur, period_id: int, branch: Optional[str]):
@@ -5787,7 +5908,7 @@ def save_transport_vehicles(req: Dict[str, Any]):
 
         # Guard: check if period is locked
         check_closed = db.execute_query(
-            "SELECT is_closed, period_label FROM billing_periods WHERE id = %s;",
+            "SELECT is_closed, period_label, start_date FROM billing_periods WHERE id = %s;",
             (period_id,),
             fetch_all=False
         )
@@ -5795,12 +5916,21 @@ def save_transport_vehicles(req: Dict[str, Any]):
             p_lbl = check_closed.get("period_label") or f"#{period_id}"
             raise HTTPException(status_code=400, detail=f"Billing month {p_lbl} is locked (read-only). Please unlock it before modifying vehicle records.")
 
+        curr_start_date = check_closed.get("start_date") if check_closed else None
+
         conn = db.get_db_connection()
         try:
             with conn.cursor() as cur:
+                # 0. Snapshot existing vehicle numbers so newly added buses can propagate to open future months
+                cur.execute(
+                    "SELECT vehicle_no FROM transport_vehicle_entries WHERE period_id = %s AND LOWER(branch) = LOWER(%s);",
+                    (period_id, branch)
+                )
+                prev_veh_keys = {_norm_vehicle_key(r[0]) for r in cur.fetchall() if r and r[0]}
+
                 # 1. Remove previous entries for this period and branch
                 cur.execute(
-                    "DELETE FROM transport_vehicle_entries WHERE period_id = %s AND branch = %s;",
+                    "DELETE FROM transport_vehicle_entries WHERE period_id = %s AND LOWER(branch) = LOWER(%s);",
                     (period_id, branch)
                 )
 
@@ -5826,6 +5956,7 @@ def save_transport_vehicles(req: Dict[str, Any]):
                 """
 
                 saved_ids = []
+                added_vehicles = []
                 for order, v in enumerate(vehicles):
                     v_no = str(v.get("vehicle_no") or "").strip()
                     if not v_no:
@@ -5833,6 +5964,8 @@ def save_transport_vehicles(req: Dict[str, Any]):
                     make = str(v.get("make") or "").strip()
                     model = str(v.get("model") or "").strip()
                     remarks = str(v.get("remarks") or "").strip()
+                    if _norm_vehicle_key(v_no) not in prev_veh_keys:
+                        added_vehicles.append((v_no, make, model, remarks))
 
                     fuel = float(_clean_num(v.get("fuel_expenses", 0)))
                     fc = float(_clean_num(v.get("fc_cost", 0)))
@@ -5887,14 +6020,69 @@ def save_transport_vehicles(req: Dict[str, Any]):
                 compute_and_upsert_transport_census(cur, period_id, census_update, branch=branch)
                 sync_fleet_vehicles(cur, period_id, branch)
 
+                # 3. Propagate any newly added bus(es) to later open transport months so new & subsequent months stay in sync
+                propagated_periods = []
+                if added_vehicles and curr_start_date is not None:
+                    cur.execute(
+                        """
+                        SELECT id, period_label
+                        FROM billing_periods
+                        WHERE module = 'transport'
+                          AND id != %s
+                          AND COALESCE(is_closed, false) = false
+                          AND start_date > %s
+                          AND (branch = 'all' OR branch IS NULL OR LOWER(branch) = LOWER(%s))
+                        ORDER BY start_date, id;
+                        """,
+                        (period_id, curr_start_date, branch),
+                    )
+                    later_periods = cur.fetchall()
+                    for later_pid, later_lbl in later_periods:
+                        cur.execute(
+                            "SELECT vehicle_no, COALESCE(display_order, 0) FROM transport_vehicle_entries WHERE period_id = %s AND LOWER(branch) = LOWER(%s);",
+                            (later_pid, branch),
+                        )
+                        later_rows = cur.fetchall()
+                        later_keys = {_norm_vehicle_key(r[0]) for r in later_rows if r and r[0]}
+                        next_order = max((int(r[1] or 0) for r in later_rows), default=-1) + 1
+                        inserted_any = False
+                        for v_no, make, model, remarks in added_vehicles:
+                            if _norm_vehicle_key(v_no) in later_keys:
+                                continue
+                            cur.execute(
+                                ins_sql,
+                                (
+                                    later_pid, branch, v_no, make, model,
+                                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                                    0.0, 0.0, 0.0, next_order, remarks,
+                                ),
+                            )
+                            next_order += 1
+                            later_keys.add(_norm_vehicle_key(v_no))
+                            inserted_any = True
+                        if inserted_any:
+                            sync_fleet_vehicles(cur, later_pid, branch)
+                            cur.execute(
+                                """
+                                UPDATE transport_census_entries
+                                SET vehicles_count = %s
+                                WHERE period_id = %s AND LOWER(branch) = LOWER(%s);
+                                """,
+                                (f"{len(later_keys)} Buses", later_pid, branch),
+                            )
+                            sync_fleet_census(cur, later_pid, branch)
+                            propagated_periods.append(later_lbl or str(later_pid))
+
                 conn.commit()
 
                 return {
                     "status": "success",
-                    "message": f"Saved {bus_count} vehicles for {branch} successfully",
+                    "message": f"Saved {bus_count} vehicles for {branch} successfully"
+                    + (f" and added new bus(es) to {', '.join(propagated_periods)}" if propagated_periods else ""),
                     "period_id": period_id,
                     "branch": branch,
                     "bus_count": bus_count,
+                    "propagated_periods": propagated_periods,
                     "total_expenses": tot_exp,
                     "diesel_litres": tot_diesel,
                     "km_run": tot_km,

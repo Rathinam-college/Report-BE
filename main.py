@@ -16,6 +16,7 @@ import bcrypt
 import database as db
 import system_manager
 import formula_engine as fe
+import migrate
 
 app = FastAPI(
     title="Rathinam Report & Analytics API",
@@ -693,6 +694,22 @@ def create_period(req: PeriodCreate):
                     conn.commit()
                 finally:
                     db.release_db_connection(conn)
+            elif mod == "audit":
+                conn = db.get_db_connection()
+                try:
+                    with conn.cursor() as cur:
+                        _seed_audit_period_from_master(cur, new_period["id"])
+                    conn.commit()
+                finally:
+                    db.release_db_connection(conn)
+        elif mod == "audit":
+            conn = db.get_db_connection()
+            try:
+                with conn.cursor() as cur:
+                    _seed_audit_period_from_master(cur, new_period["id"])
+                conn.commit()
+            finally:
+                db.release_db_connection(conn)
         elif mod == "transport":
             # Distinct baseline initialization: if req.branch is specified (e.g. 'KPM'), ONLY initialize for that branch!
             target_branch = req.branch if (req.branch and req.branch != "all") else None
@@ -6382,6 +6399,10 @@ def _serialize_audit_rows(rows):
     return out
 
 
+def _seed_audit_period_from_master(cur, target_period_id: int):
+    migrate.seed_audit_period_from_master(cur, target_period_id)
+
+
 @app.get("/api/audit/non-academic-report")
 def get_audit_non_academic_report(period_id: str = "all"):
     try:
@@ -6720,6 +6741,79 @@ def create_audit_master_department(req: Dict[str, Any]):
             (topic, s_no, department, default_auditees, default_criteria, default_cycle_no, display_order),
             fetch_all=False,
         )
+        # Propagate newly added master parameter into open Audit months (blank scores & text only)
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id FROM billing_periods WHERE module = 'audit' AND COALESCE(is_closed, FALSE) = FALSE ORDER BY start_date, id;"
+                )
+                for (pid,) in cur.fetchall():
+                    if topic == "non_academic_report":
+                        cur.execute(
+                            "SELECT 1 FROM audit_non_academic_reports WHERE period_id = %s AND LOWER(TRIM(department)) = LOWER(%s) LIMIT 1;",
+                            (pid, department),
+                        )
+                        if not cur.fetchone():
+                            cur.execute(
+                                """
+                                INSERT INTO audit_non_academic_reports (
+                                    period_id, s_no, department, auditees,
+                                    admin_score, maintenance_support, equipment_maintenance, cafeteria,
+                                    site_infra, transport, security, restroom, sick_bay, library,
+                                    total_score, score_pct, remarks
+                                ) VALUES (%s, %s, %s, %s, '', '', '', '', '', '', '', '', '', '', 0, 0, '');
+                                """,
+                                (pid, s_no, department, default_auditees),
+                            )
+                    elif topic == "non_academic_schedule":
+                        cur.execute(
+                            "SELECT 1 FROM audit_non_academic_schedules WHERE period_id = %s AND LOWER(TRIM(department)) = LOWER(%s) LIMIT 1;",
+                            (pid, department),
+                        )
+                        if not cur.fetchone():
+                            cur.execute(
+                                """
+                                INSERT INTO audit_non_academic_schedules (
+                                    period_id, s_no, department, auditees, planned_date, time_slot, auditors, status, remarks
+                                ) VALUES (%s, %s, %s, %s, '', '', '', '', '');
+                                """,
+                                (pid, s_no, department, default_auditees),
+                            )
+                    elif topic == "internal_report":
+                        cur.execute(
+                            "SELECT 1 FROM audit_internal_reports WHERE period_id = %s AND LOWER(TRIM(department)) = LOWER(%s) LIMIT 1;",
+                            (pid, department),
+                        )
+                        if not cur.fetchone():
+                            cur.execute(
+                                """
+                                INSERT INTO audit_internal_reports (
+                                    period_id, cycle_no, criteria, s_no, department, status, total_scores, remarks
+                                ) VALUES (%s, %s, %s, %s, %s, '', 0, '');
+                                """,
+                                (pid, default_cycle_no, default_criteria, s_no, department),
+                            )
+                    elif topic == "nc_tracker":
+                        cur.execute(
+                            "SELECT 1 FROM audit_nc_tracker WHERE period_id = %s AND LOWER(TRIM(department)) = LOWER(%s) LIMIT 1;",
+                            (pid, department),
+                        )
+                        if not cur.fetchone():
+                            cur.execute("SELECT COUNT(*) FROM audit_nc_tracker WHERE period_id = %s;", (pid,))
+                            nc_cnt = cur.fetchone()[0] + 1
+                            cur.execute(
+                                """
+                                INSERT INTO audit_nc_tracker (
+                                    period_id, s_no, nc_no, department, area, nc_description, severity,
+                                    root_cause, corrective_action, responsible_person, target_date, closed_date, status, remarks
+                                ) VALUES (%s, %s, %s, %s, '', '', 'Minor', '', '', '', '', '', '', '');
+                                """,
+                                (pid, s_no, f"NC-{nc_cnt}", department),
+                            )
+                conn.commit()
+        finally:
+            db.release_db_connection(conn)
         return {"status": "success", "data": _serialize_audit_rows([row])[0] if row else None}
     except HTTPException:
         raise

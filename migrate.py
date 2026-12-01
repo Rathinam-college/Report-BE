@@ -946,6 +946,156 @@ def run_migrations():
     return True
 
 
+def seed_audit_period_from_master(cur, target_period_id: int):
+    """Populates blank-score/text Audit parameter rows from audit_master_departments for any empty Audit topic."""
+    cur.execute("SELECT COUNT(*) FROM audit_non_academic_reports WHERE period_id = %s;", (target_period_id,))
+    if cur.fetchone()[0] == 0:
+        cur.execute(
+            """
+            SELECT s_no, department, default_auditees
+            FROM audit_master_departments
+            WHERE topic = 'non_academic_report' AND COALESCE(is_active, TRUE) = TRUE
+            ORDER BY display_order ASC, s_no ASC, id ASC;
+            """
+        )
+        m_rows = cur.fetchall()
+        if not m_rows:
+            cur.execute(
+                """
+                SELECT s_no, department, auditees
+                FROM audit_non_academic_reports
+                WHERE period_id = (
+                    SELECT period_id FROM audit_non_academic_reports
+                    WHERE period_id != %s GROUP BY period_id ORDER BY period_id DESC LIMIT 1
+                )
+                ORDER BY s_no ASC, id ASC;
+                """,
+                (target_period_id,),
+            )
+            m_rows = cur.fetchall()
+        for s_no, dept, auditees in m_rows:
+            cur.execute(
+                """
+                INSERT INTO audit_non_academic_reports (
+                    period_id, s_no, department, auditees,
+                    admin_score, maintenance_support, equipment_maintenance, cafeteria,
+                    site_infra, transport, security, restroom, sick_bay, library,
+                    total_score, score_pct, remarks
+                ) VALUES (%s, %s, %s, %s, '', '', '', '', '', '', '', '', '', '', 0, 0, '');
+                """,
+                (target_period_id, s_no, dept, auditees or ""),
+            )
+
+    cur.execute("SELECT COUNT(*) FROM audit_non_academic_schedules WHERE period_id = %s;", (target_period_id,))
+    if cur.fetchone()[0] == 0:
+        cur.execute(
+            """
+            SELECT s_no, department, default_auditees
+            FROM audit_master_departments
+            WHERE topic = 'non_academic_schedule' AND COALESCE(is_active, TRUE) = TRUE
+            ORDER BY display_order ASC, s_no ASC, id ASC;
+            """
+        )
+        m_rows = cur.fetchall()
+        if not m_rows:
+            cur.execute(
+                """
+                SELECT s_no, department, auditees
+                FROM audit_non_academic_schedules
+                WHERE period_id = (
+                    SELECT period_id FROM audit_non_academic_schedules
+                    WHERE period_id != %s GROUP BY period_id ORDER BY period_id DESC LIMIT 1
+                )
+                ORDER BY s_no ASC, id ASC;
+                """,
+                (target_period_id,),
+            )
+            m_rows = cur.fetchall()
+        for s_no, dept, auditees in m_rows:
+            cur.execute(
+                """
+                INSERT INTO audit_non_academic_schedules (
+                    period_id, s_no, department, auditees, planned_date, time_slot, auditors, status, remarks
+                ) VALUES (%s, %s, %s, %s, '', '', '', '', '');
+                """,
+                (target_period_id, s_no, dept, auditees or ""),
+            )
+
+    cur.execute("SELECT COUNT(*) FROM audit_internal_reports WHERE period_id = %s;", (target_period_id,))
+    if cur.fetchone()[0] == 0:
+        cur.execute(
+            """
+            SELECT s_no, department, default_criteria, default_cycle_no
+            FROM audit_master_departments
+            WHERE topic = 'internal_report' AND COALESCE(is_active, TRUE) = TRUE
+            ORDER BY display_order ASC, s_no ASC, id ASC;
+            """
+        )
+        m_rows = cur.fetchall()
+        if not m_rows:
+            cur.execute(
+                """
+                SELECT s_no, department, criteria, cycle_no
+                FROM audit_internal_reports
+                WHERE period_id = (
+                    SELECT period_id FROM audit_internal_reports
+                    WHERE period_id != %s GROUP BY period_id ORDER BY period_id DESC LIMIT 1
+                )
+                ORDER BY s_no ASC, id ASC;
+                """,
+                (target_period_id,),
+            )
+            m_rows = cur.fetchall()
+        for s_no, dept, criteria, cycle_no in m_rows:
+            cur.execute(
+                """
+                INSERT INTO audit_internal_reports (
+                    period_id, cycle_no, criteria, s_no, department, status, total_scores, remarks
+                ) VALUES (%s, %s, %s, %s, %s, '', 0, '');
+                """,
+                (target_period_id, cycle_no or "12", criteria or "QMS - 9001:2015", s_no, dept),
+            )
+
+    # 4. NA - Non-Conformity Consolidated Tracker 2026
+    cur.execute("SELECT COUNT(*) FROM audit_nc_tracker WHERE period_id = %s;", (target_period_id,))
+    if cur.fetchone()[0] == 0:
+        cur.execute(
+            """
+            SELECT s_no, department
+            FROM audit_master_departments
+            WHERE topic = 'nc_tracker' AND COALESCE(is_active, TRUE) = TRUE
+            ORDER BY display_order ASC, s_no ASC, id ASC;
+            """
+        )
+        m_rows = cur.fetchall()
+        if not m_rows:
+            cur.execute(
+                """
+                SELECT MIN(s_no) AS s_no, department
+                FROM audit_nc_tracker
+                WHERE period_id = (
+                    SELECT period_id FROM audit_nc_tracker
+                    WHERE period_id != %s GROUP BY period_id ORDER BY period_id DESC LIMIT 1
+                )
+                GROUP BY department
+                ORDER BY MIN(s_no) ASC;
+                """,
+                (target_period_id,),
+            )
+            m_rows = cur.fetchall()
+        for idx, (s_no, dept) in enumerate(m_rows):
+            row_no = s_no or (idx + 1)
+            cur.execute(
+                """
+                INSERT INTO audit_nc_tracker (
+                    period_id, s_no, nc_no, department, area, nc_description, severity,
+                    root_cause, corrective_action, responsible_person, target_date, closed_date, status, remarks
+                ) VALUES (%s, %s, %s, %s, '', '', 'Minor', '', '', '', '', '', '', '');
+                """,
+                (target_period_id, row_no, f"NC-{idx + 1}", dept),
+            )
+
+
 def seed_audit_master_and_initial_data():
     """Seeds audit_master_departments and initial Oct-26 Internal Audit rows if empty."""
     conn = db.get_db_connection()
@@ -990,6 +1140,28 @@ def seed_audit_master_and_initial_data():
                         """,
                         (topic, s_no, dept, auditees, s_no),
                     )
+
+            nc_depts = [
+                (1, "KPM"),
+                (2, "RPS"),
+                (3, "RTC"),
+                (4, "Physio"),
+                (5, "RGU"),
+                (6, "Pharmacy"),
+                (7, "ZIA"),
+                (8, "TIPS"),
+                (9, "IT &CCTV"),
+                (10, "Stores"),
+            ]
+            for s_no, dept in nc_depts:
+                cur.execute(
+                    """
+                    INSERT INTO audit_master_departments (topic, s_no, department, default_auditees, default_criteria, default_cycle_no, display_order)
+                    VALUES ('nc_tracker', %s, %s, '', 'NA Non-Conformity Tracker', '', %s)
+                    ON CONFLICT (topic, department) DO NOTHING;
+                    """,
+                    (s_no, dept, s_no),
+                )
 
             # Ensure Audit module has its own billing_periods (Jun'26 - Oct'26)
             audit_months = [
@@ -1181,6 +1353,11 @@ def seed_audit_master_and_initial_data():
                             """,
                             (oct_pid, s_no, f"NC-{s_no}", dept, nc_dt, desc, act, resp, t_dt, st),
                         )
+
+            # Ensure all Audit periods (Jun'26 - Oct'26 and any new months) have the parameter rows from Master Data
+            cur.execute("SELECT id FROM billing_periods WHERE module = 'audit' ORDER BY start_date, id;")
+            for (audit_pid,) in cur.fetchall():
+                seed_audit_period_from_master(cur, audit_pid)
         conn.commit()
         print("  [OK] Audit Master Departments & Initial Oct-26 Data Seeded")
     finally:

@@ -509,6 +509,14 @@ class PagePermissionItem(BaseModel):
 class PagePermissionsBatch(BaseModel):
     permissions: List[PagePermissionItem]
 
+class UserPagePermissionItem(BaseModel):
+    user_id: int
+    page_id: str
+    can_access: bool
+
+class UserPagePermissionsBatch(BaseModel):
+    permissions: List[UserPagePermissionItem]
+
 class ClearDataRequest(BaseModel):
     confirmation_code: str
 
@@ -7039,6 +7047,71 @@ def save_page_access_permissions(req: PagePermissionsBatch):
                     """, (p.role, p.page_id, can_acc))
                 conn.commit()
                 return {"status": "success", "message": "Page access permissions updated successfully"}
+        finally:
+            db.release_db_connection(conn)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+def _ensure_user_page_permissions_table(cur):
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS user_page_permissions (
+            id SERIAL PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            page_id VARCHAR(60) NOT NULL,
+            can_access BOOLEAN NOT NULL DEFAULT true,
+            CONSTRAINT uq_user_page_id UNIQUE (user_id, page_id)
+        );
+        """
+    )
+
+
+@app.get("/api/permissions/user-access")
+def get_user_access_permissions(user_id: Optional[int] = None):
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_user_page_permissions_table(cur)
+                conn.commit()
+        finally:
+            db.release_db_connection(conn)
+        if user_id is not None:
+            perms = db.execute_query(
+                "SELECT user_id, page_id, can_access FROM user_page_permissions WHERE user_id = %s ORDER BY page_id",
+                (user_id,),
+            )
+        else:
+            perms = db.execute_query(
+                "SELECT user_id, page_id, can_access FROM user_page_permissions ORDER BY user_id, page_id"
+            )
+        return perms
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/permissions/user-access")
+def save_user_access_permissions(req: UserPagePermissionsBatch):
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_user_page_permissions_table(cur)
+                for p in req.permissions:
+                    # Root admin account (ID 1) always retains full access to all pages
+                    can_acc = True if p.user_id == 1 else p.can_access
+                    cur.execute(
+                        """
+                        INSERT INTO user_page_permissions (user_id, page_id, can_access)
+                        VALUES (%s, %s, %s)
+                        ON CONFLICT (user_id, page_id)
+                        DO UPDATE SET can_access = EXCLUDED.can_access;
+                        """,
+                        (p.user_id, p.page_id, can_acc),
+                    )
+                conn.commit()
+                return {"status": "success", "message": "User page access permissions updated successfully"}
         finally:
             db.release_db_connection(conn)
     except Exception as e:

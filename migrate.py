@@ -193,6 +193,13 @@ MIGRATION_STEPS = [
             can_delete BOOLEAN NOT NULL DEFAULT false,
             CONSTRAINT uq_role_page UNIQUE (role, page_key)
         );
+        CREATE TABLE IF NOT EXISTS user_page_permissions (
+            id SERIAL PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            page_id VARCHAR(60) NOT NULL,
+            can_access BOOLEAN NOT NULL DEFAULT true,
+            CONSTRAINT uq_user_page_id UNIQUE (user_id, page_id)
+        );
         """
     ),
     (

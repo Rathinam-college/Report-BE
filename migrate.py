@@ -200,6 +200,20 @@ MIGRATION_STEPS = [
             can_access BOOLEAN NOT NULL DEFAULT true,
             CONSTRAINT uq_user_page_id UNIQUE (user_id, page_id)
         );
+        CREATE TABLE IF NOT EXISTS system_activity_logs (
+            id SERIAL PRIMARY KEY,
+            user_id INTEGER,
+            username VARCHAR(80) DEFAULT '',
+            full_name VARCHAR(120) DEFAULT '',
+            role VARCHAR(50) DEFAULT '',
+            action VARCHAR(30) NOT NULL,
+            page VARCHAR(100) NOT NULL,
+            module VARCHAR(50) DEFAULT '',
+            method VARCHAR(10) DEFAULT '',
+            endpoint VARCHAR(200) DEFAULT '',
+            details TEXT DEFAULT '',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
         """
     ),
     (

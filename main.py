@@ -50,7 +50,20 @@ async def rewrite_report_subpath(request: Request, call_next):
         request.scope["path"] = path.replace("/Report/uploads", "/uploads", 1)
     elif path.startswith("/report/uploads"):
         request.scope["path"] = path.replace("/report/uploads", "/uploads", 1)
-    return await call_next(request)
+    response = await call_next(request)
+    try:
+        norm_path = request.scope.get("path", "")
+        if (
+            request.method in ("POST", "PUT", "PATCH", "DELETE")
+            and response.status_code < 400
+            and norm_path.startswith("/api/")
+            and not norm_path.startswith("/api/logs")
+            and not norm_path.startswith("/api/auth/login")
+        ):
+            _log_http_mutation(request, norm_path)
+    except Exception:
+        pass
+    return response
 
 def ensure_schema_compatibility():
     """
@@ -542,6 +555,18 @@ def login(req: LoginRequest):
             raise HTTPException(status_code=401, detail="Invalid username or password")
         
         db.execute_commit("UPDATE users SET last_login = CURRENT_TIMESTAMP WHERE id = %s", (user["id"],))
+        _record_activity_log(
+            user_id=user["id"],
+            username=user["username"],
+            full_name=user["full_name"] or user["username"],
+            role=user["role"],
+            action="LOGIN",
+            page="System Login",
+            module="auth",
+            method="POST",
+            endpoint="/api/auth/login",
+            details=f"Signed in as {user['full_name'] or user['username']} ({user['role']})"
+        )
 
         return {
             "status": "success",
@@ -7114,6 +7139,235 @@ def save_user_access_permissions(req: UserPagePermissionsBatch):
                 return {"status": "success", "message": "User page access permissions updated successfully"}
         finally:
             db.release_db_connection(conn)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+def _ensure_activity_logs_table(cur):
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS system_activity_logs (
+            id SERIAL PRIMARY KEY,
+            user_id INTEGER,
+            username VARCHAR(80) DEFAULT '',
+            full_name VARCHAR(120) DEFAULT '',
+            role VARCHAR(50) DEFAULT '',
+            action VARCHAR(30) NOT NULL,
+            page VARCHAR(100) NOT NULL,
+            module VARCHAR(50) DEFAULT '',
+            method VARCHAR(10) DEFAULT '',
+            endpoint VARCHAR(200) DEFAULT '',
+            details TEXT DEFAULT '',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+    )
+
+
+def _record_activity_log(
+    user_id=None,
+    username="",
+    full_name="",
+    role="",
+    action="VIEW",
+    page="",
+    module="",
+    method="GET",
+    endpoint="",
+    details=""
+):
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_activity_logs_table(cur)
+                cur.execute(
+                    """
+                    INSERT INTO system_activity_logs (
+                        user_id, username, full_name, role, action, page, module, method, endpoint, details
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+                    """,
+                    (
+                        int(user_id) if str(user_id).isdigit() else None,
+                        str(username or "")[:80],
+                        str(full_name or "")[:120],
+                        str(role or "")[:50],
+                        str(action or "VIEW")[:30],
+                        str(page or "Portal")[:100],
+                        str(module or "")[:50],
+                        str(method or "")[:10],
+                        str(endpoint or "")[:200],
+                        str(details or "")[:500],
+                    ),
+                )
+                conn.commit()
+        finally:
+            db.release_db_connection(conn)
+    except Exception:
+        pass
+
+
+def _infer_log_meta(method: str, path: str):
+    p = path.lower()
+    action = "DELETE" if method == "DELETE" else ("UPDATE" if method in ("PUT", "PATCH") else "ENTRY")
+    if "/lock" in p or "/unlock" in p or "/permissions" in p or "/budget" in p or "/toggle" in p:
+        if method != "DELETE":
+            action = "UPDATE"
+
+    module = "general"
+    page = "Operations"
+    if "/matrix" in p or "/entries" in p or "/food" in p:
+        module = "food" if "/food" in p else "data_entry"
+        page = "Data Entry / Matrix"
+    elif "/hostel/daily-occupancy" in p:
+        module, page = "hostel", "Hostel — Daily Occupancy"
+    elif "/hostel" in p:
+        module, page = "hostel", "Hostel — Data Entry / Master"
+    elif "/transport/vehicles" in p:
+        module, page = "transport", "Transport — Vehicle Wise Ledger"
+    elif "/transport/budget" in p:
+        module, page = "transport", "Transport — Fleet Budget"
+    elif "/transport" in p:
+        module, page = "transport", "Transport — Data Entry / Master"
+    elif "/audit" in p:
+        module, page = "audit", "Audit — 4-Topic Entry / Master"
+    elif "/cctv" in p:
+        module, page = "cctv", "CCTV — Entry / Master"
+    elif "/attachments" in p:
+        module, page = "attachments", "Attachments & Bills"
+    elif "/periods" in p:
+        module, page = "master_data", "Master Data — Billing Periods"
+    elif "/master" in p or "/cost-heads" in p or "/categories" in p:
+        module, page = "master_data", "Master Data Configuration"
+    elif "/users" in p:
+        module, page = "admin", "Admin — User Control"
+    elif "/permissions" in p:
+        module, page = "admin", "Admin — Page Control"
+    elif "/system" in p:
+        module, page = "admin", "Admin — System & Backup"
+
+    details = f"{method} {path}"
+    return action, page, module, details
+
+
+def _log_http_mutation(request: Request, norm_path: str):
+    h = request.headers
+    uid = h.get("x-user-id")
+    uname = h.get("x-username") or ""
+    fname = h.get("x-user-name") or uname or "System User"
+    role = h.get("x-user-role") or ""
+    action, page, module, details = _infer_log_meta(request.method, norm_path)
+    _record_activity_log(
+        user_id=uid,
+        username=uname,
+        full_name=fname,
+        role=role,
+        action=action,
+        page=page,
+        module=module,
+        method=request.method,
+        endpoint=norm_path,
+        details=details,
+    )
+
+
+@app.post("/api/logs/view")
+def record_page_view_log(req: Dict[str, Any], request: Request):
+    h = request.headers
+    uid = req.get("user_id") or h.get("x-user-id")
+    uname = req.get("username") or h.get("x-username") or ""
+    fname = req.get("full_name") or h.get("x-user-name") or uname or "User"
+    role = req.get("role") or h.get("x-user-role") or ""
+    page = str(req.get("page") or "Portal").strip()
+    module = str(req.get("module") or "").strip()
+    details = str(req.get("details") or f"Viewed {page}").strip()
+    _record_activity_log(
+        user_id=uid,
+        username=uname,
+        full_name=fname,
+        role=role,
+        action="VIEW",
+        page=page,
+        module=module,
+        method="VIEW",
+        endpoint=page,
+        details=details,
+    )
+    return {"status": "success"}
+
+
+@app.get("/api/logs")
+def get_system_activity_logs(
+    limit: int = 10,
+    offset: int = 0,
+    action: Optional[str] = None,
+    module: Optional[str] = None,
+    user_id: Optional[str] = None,
+    search: Optional[str] = None,
+):
+    try:
+        safe_limit = max(10, min(50, int(limit)))
+        safe_offset = max(0, int(offset))
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_activity_logs_table(cur)
+                conn.commit()
+        finally:
+            db.release_db_connection(conn)
+
+        clauses = []
+        params = []
+        if action and action.lower() != "all":
+            clauses.append("UPPER(action) = UPPER(%s)")
+            params.append(action.strip())
+        if module and module.lower() != "all":
+            clauses.append("LOWER(module) = LOWER(%s)")
+            params.append(module.strip())
+        if user_id and user_id.lower() != "all":
+            if str(user_id).strip().isdigit():
+                clauses.append("user_id = %s")
+                params.append(int(user_id))
+            else:
+                clauses.append("LOWER(username) = LOWER(%s)")
+                params.append(user_id.strip())
+        if search and search.strip():
+            like = f"%{search.strip()}%"
+            clauses.append("(username ILIKE %s OR full_name ILIKE %s OR page ILIKE %s OR details ILIKE %s)")
+            params.extend([like, like, like, like])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        cnt_row = db.execute_query(
+            f"SELECT COUNT(*) AS total FROM system_activity_logs {where_sql};",
+            tuple(params),
+            fetch_all=False,
+        )
+        total = int(cnt_row["total"]) if cnt_row else 0
+
+        rows = db.execute_query(
+            f"""
+            SELECT id, user_id, username, full_name, role, action, page, module, method, endpoint, details, created_at
+            FROM system_activity_logs
+            {where_sql}
+            ORDER BY created_at DESC, id DESC
+            LIMIT %s OFFSET %s;
+            """,
+            tuple(params + [safe_limit, safe_offset]),
+        )
+        out = []
+        for r in rows:
+            item = dict(r)
+            if isinstance(item.get("created_at"), (datetime, date)):
+                item["created_at"] = item["created_at"].isoformat()
+            out.append(item)
+
+        return {
+            "status": "success",
+            "logs": out,
+            "total": total,
+            "limit": safe_limit,
+            "offset": safe_offset,
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

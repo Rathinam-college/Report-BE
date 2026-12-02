@@ -735,11 +735,29 @@ def create_period(req: PeriodCreate):
                     conn.commit()
                 finally:
                     db.release_db_connection(conn)
+            elif mod == "purchase":
+                conn = db.get_db_connection()
+                try:
+                    with conn.cursor() as cur:
+                        _seed_purchase_period_from_last_month(cur, new_period["id"], req.clone_from_period_id)
+                        _seed_purchase_summary2_from_last_month(cur, new_period["id"], req.clone_from_period_id)
+                    conn.commit()
+                finally:
+                    db.release_db_connection(conn)
         elif mod == "audit":
             conn = db.get_db_connection()
             try:
                 with conn.cursor() as cur:
                     _seed_audit_period_from_master(cur, new_period["id"])
+                conn.commit()
+            finally:
+                db.release_db_connection(conn)
+        elif mod == "purchase":
+            conn = db.get_db_connection()
+            try:
+                with conn.cursor() as cur:
+                    _seed_purchase_period_from_last_month(cur, new_period["id"])
+                    _seed_purchase_summary2_from_last_month(cur, new_period["id"])
                 conn.commit()
             finally:
                 db.release_db_connection(conn)
@@ -7231,6 +7249,10 @@ def _infer_log_meta(method: str, path: str):
         module, page = "transport", "Transport — Data Entry / Master"
     elif "/audit" in p:
         module, page = "audit", "Audit — 4-Topic Entry / Master"
+    elif "/purchase/summary2" in p:
+        module, page = "purchase", "Purchase — Summary 2"
+    elif "/purchase" in p:
+        module, page = "purchase", "Purchase — Summary 1"
     elif "/cctv" in p:
         module, page = "cctv", "CCTV — Entry / Master"
     elif "/attachments" in p:
@@ -7888,6 +7910,636 @@ def get_attachment_presentation_slides(attachment_id: int):
                 "total_slides": 0,
                 "slides": []
             }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ==============================================================================
+# PURCHASE OPERATIONS — SUMMARY 1 (MONTHLY ENTRY & LAST MONTH CARRY-OVER)
+# ==============================================================================
+
+PURCHASE_SUMMARY1_DEFAULTS = [
+    (1, "1", "No. of PR received", "175", "Nos", ""),
+    (2, "2", "No. of PR Pending", "1", "Nos", "Clarification"),
+    (3, "2", "No. of PR closed", "174", "Nos", ""),
+    (4, "3", "No. of PO's released for the month", "188", "Nos", ""),
+    (5, "4", "Supply Pending PO", "19", "Nos", ""),
+    (6, "5", "Waiting for Approval PO", "0", "Nos", ""),
+    (7, "6", "PO released  value for the month INR", "279.13", "INR", ""),
+    (8, "7", "Rejection (Quality issue) .......... Nos  and Cost of poor quality in INR ............../-", "0", "INR", ""),
+    (9, "8", "Long time pending items (if any delay in delivery)..........", "0", "INR", ""),
+]
+
+
+def _ensure_purchase_tables(cur):
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS purchase_summary_entries (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            page_no INT NOT NULL DEFAULT 1,
+            summary_name VARCHAR(80) NOT NULL DEFAULT 'Summary 1',
+            row_order INT NOT NULL DEFAULT 1,
+            s_no VARCHAR(20) NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            qty_value VARCHAR(80) NOT NULL DEFAULT '',
+            uom VARCHAR(40) NOT NULL DEFAULT '',
+            remarks TEXT NOT NULL DEFAULT '',
+            updated_by VARCHAR(100) DEFAULT '',
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_purchase_summary_period
+            ON purchase_summary_entries(period_id, page_no, row_order);
+        """
+    )
+
+
+def _get_prev_purchase_period(cur, period_id: int):
+    cur.execute(
+        "SELECT id, start_date FROM billing_periods WHERE id = %s;",
+        (period_id,),
+    )
+    curr = cur.fetchone()
+    if not curr:
+        return None
+    curr_id, curr_start = curr[0], curr[1]
+    cur.execute(
+        """
+        SELECT id, period_code, period_label, start_date
+        FROM billing_periods
+        WHERE module = 'purchase'
+          AND id <> %s
+          AND (start_date < %s OR (start_date = %s AND id < %s))
+        ORDER BY start_date DESC, id DESC
+        LIMIT 1;
+        """,
+        (curr_id, curr_start, curr_start, curr_id),
+    )
+    prev = cur.fetchone()
+    if not prev:
+        return None
+    return {
+        "id": prev[0],
+        "period_code": prev[1],
+        "period_label": prev[2],
+    }
+
+
+def _fetch_purchase_summary_rows(cur, period_id: int, page_no: int = 1):
+    cur.execute(
+        """
+        SELECT id, period_id, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by, updated_at
+        FROM purchase_summary_entries
+        WHERE period_id = %s AND page_no = %s
+        ORDER BY row_order ASC, id ASC;
+        """,
+        (period_id, page_no),
+    )
+    cols = ["id", "period_id", "page_no", "summary_name", "row_order", "s_no", "description", "qty_value", "uom", "remarks", "updated_by", "updated_at"]
+    out = []
+    for r in cur.fetchall():
+        item = dict(zip(cols, r))
+        if item.get("updated_at"):
+            item["updated_at"] = item["updated_at"].isoformat()
+        out.append(item)
+    return out
+
+
+def _seed_purchase_period_from_last_month(cur, target_period_id: int, source_period_id: Optional[int] = None, page_no: int = 1):
+    _ensure_purchase_tables(cur)
+    cur.execute(
+        "SELECT COUNT(*) FROM purchase_summary_entries WHERE period_id = %s AND page_no = %s;",
+        (target_period_id, page_no),
+    )
+    if cur.fetchone()[0] > 0:
+        return
+
+    src_id = source_period_id
+    if not src_id:
+        prev = _get_prev_purchase_period(cur, target_period_id)
+        if prev:
+            src_id = prev["id"]
+    if not src_id:
+        cur.execute(
+            """
+            SELECT pse.period_id
+            FROM purchase_summary_entries pse
+            JOIN billing_periods bp ON bp.id = pse.period_id
+            WHERE pse.page_no = %s AND pse.period_id <> %s
+            ORDER BY bp.start_date DESC, pse.period_id DESC
+            LIMIT 1;
+            """,
+            (page_no, target_period_id),
+        )
+        r = cur.fetchone()
+        if r:
+            src_id = r[0]
+
+    if src_id:
+        cur.execute(
+            """
+            INSERT INTO purchase_summary_entries (
+                period_id, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by
+            )
+            SELECT %s, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, 'copied_last_month'
+            FROM purchase_summary_entries
+            WHERE period_id = %s AND page_no = %s
+            ORDER BY row_order ASC, id ASC;
+            """,
+            (target_period_id, src_id, page_no),
+        )
+        if cur.rowcount > 0:
+            return
+
+    for r_ord, s_no, desc, qty_val, uom, rem in PURCHASE_SUMMARY1_DEFAULTS:
+        cur.execute(
+            """
+            INSERT INTO purchase_summary_entries (
+                period_id, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by
+            )
+            VALUES (%s, %s, 'Summary 1', %s, %s, %s, %s, %s, %s, 'system_seed');
+            """,
+            (target_period_id, page_no, r_ord, s_no, desc, qty_val, uom, rem),
+        )
+
+
+class PurchaseSummaryRowIn(BaseModel):
+    s_no: str = ""
+    description: str = ""
+    qty_value: str = ""
+    uom: str = "Nos"
+    remarks: str = ""
+
+
+class PurchaseSummarySaveRequest(BaseModel):
+    period_id: int
+    page_no: int = 1
+    summary_name: str = "Summary 1"
+    rows: List[PurchaseSummaryRowIn]
+    updated_by: Optional[str] = ""
+
+
+class PurchaseCopyLastMonthRequest(BaseModel):
+    period_id: int
+    page_no: int = 1
+
+
+@app.get("/api/purchase/summary1")
+def get_purchase_summary1(period_id: Optional[int] = None, page_no: int = 1):
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_purchase_tables(cur)
+                cur.execute(
+                    """
+                    SELECT id, period_code, period_label, start_date, end_date, is_closed
+                    FROM billing_periods
+                    WHERE module = 'purchase'
+                    ORDER BY start_date ASC, id ASC;
+                    """
+                )
+                periods = [
+                    {
+                        "id": r[0],
+                        "period_code": r[1],
+                        "period_label": r[2],
+                        "start_date": str(r[3]) if r[3] else None,
+                        "end_date": str(r[4]) if r[4] else None,
+                        "is_closed": bool(r[5]),
+                    }
+                    for r in cur.fetchall()
+                ]
+
+                target_pid = periods[-1]["id"] if (period_id is None and periods) else period_id
+
+                rows = []
+                previous_period = None
+                previous_rows = []
+                if target_pid is not None:
+                    _seed_purchase_period_from_last_month(cur, target_pid, page_no=page_no)
+                    conn.commit()
+                    rows = _fetch_purchase_summary_rows(cur, target_pid, page_no)
+                    previous_period = _get_prev_purchase_period(cur, target_pid)
+                    if previous_period:
+                        previous_rows = _fetch_purchase_summary_rows(cur, previous_period["id"], page_no)
+
+                all_rows = {}
+                if period_id is None and periods:
+                    for p in periods:
+                        all_rows[str(p["id"])] = _fetch_purchase_summary_rows(cur, p["id"], page_no)
+
+                return {
+                    "status": "ok",
+                    "period_id": target_pid,
+                    "page_no": page_no,
+                    "summary_name": "Summary 1",
+                    "periods": periods,
+                    "rows": rows,
+                    "previous_period": previous_period,
+                    "previous_rows": previous_rows,
+                    "all_rows": all_rows,
+                }
+        finally:
+            db.release_db_connection(conn)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/purchase/summary1/save")
+def save_purchase_summary1(req: PurchaseSummarySaveRequest):
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_purchase_tables(cur)
+                cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s;", (req.period_id,))
+                pr = cur.fetchone()
+                if not pr:
+                    raise HTTPException(status_code=404, detail="Billing period not found")
+                if pr[0]:
+                    raise HTTPException(status_code=403, detail="This billing period is locked.")
+
+                cur.execute(
+                    "DELETE FROM purchase_summary_entries WHERE period_id = %s AND page_no = %s;",
+                    (req.period_id, req.page_no),
+                )
+                for idx, row in enumerate(req.rows, start=1):
+                    cur.execute(
+                        """
+                        INSERT INTO purchase_summary_entries (
+                            period_id, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by, updated_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP);
+                        """,
+                        (
+                            req.period_id,
+                            req.page_no,
+                            req.summary_name or "Summary 1",
+                            idx,
+                            (row.s_no or "").strip(),
+                            (row.description or "").strip(),
+                            str(row.qty_value if row.qty_value is not None else "").strip(),
+                            (row.uom or "").strip(),
+                            (row.remarks or "").strip(),
+                            (req.updated_by or "").strip(),
+                        ),
+                    )
+                conn.commit()
+                saved = _fetch_purchase_summary_rows(cur, req.period_id, req.page_no)
+                return {"status": "ok", "message": "Purchase Summary 1 saved", "rows": saved}
+        finally:
+            db.release_db_connection(conn)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/purchase/summary1/copy-last-month")
+def copy_purchase_last_month(req: PurchaseCopyLastMonthRequest):
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_purchase_tables(cur)
+                cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s;", (req.period_id,))
+                pr = cur.fetchone()
+                if not pr:
+                    raise HTTPException(status_code=404, detail="Billing period not found")
+                if pr[0]:
+                    raise HTTPException(status_code=403, detail="This billing period is locked.")
+
+                prev = _get_prev_purchase_period(cur, req.period_id)
+                if not prev:
+                    raise HTTPException(status_code=404, detail="No previous month found to copy from")
+
+                cur.execute(
+                    "DELETE FROM purchase_summary_entries WHERE period_id = %s AND page_no = %s;",
+                    (req.period_id, req.page_no),
+                )
+                _seed_purchase_period_from_last_month(cur, req.period_id, source_period_id=prev["id"], page_no=req.page_no)
+                conn.commit()
+                rows = _fetch_purchase_summary_rows(cur, req.period_id, req.page_no)
+                return {
+                    "status": "ok",
+                    "message": f"Loaded rows from {prev['period_label']}",
+                    "previous_period": prev,
+                    "rows": rows,
+                }
+        finally:
+            db.release_db_connection(conn)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ==============================================================================
+# PURCHASE OPERATIONS — SUMMARY 2 (PAGE 2: DEPARTMENT-WISE PO COUNT & VALUE)
+# ==============================================================================
+
+PURCHASE_SUMMARY2_DEFAULTS = [
+    (1, "1", "Accounts Dept", 0, 0.00),
+    (2, "2", "Admin", 0, 0.00),
+    (3, "3", "Admission", 3, 1.41),
+    (4, "4", "AIC RAISE", 16, 6.09),
+    (5, "5", "Assam", 0, 0.00),
+    (6, "6", "Bangalore Office", 0, 0.00),
+    (7, "7", "Campus", 0, 0.00),
+    (8, "8", "Chairman Office", 0, 0.00),
+    (9, "9", "Control Room", 1, 0.32),
+    (10, "10", "Electrical", 0, 0.00),
+    (11, "11", "ERP", 0, 0.00),
+    (12, "12", "Grand Hall", 0, 0.00),
+    (13, "13", "Hostel", 2, 0.32),
+    (14, "14", "House Keeping", 0, 0.00),
+    (15, "15", "HR Dept", 4, 3.09),
+    (16, "16", "ICT CCTV", 0, 0.00),
+    (17, "17", "ICT RCAS", 0, 0.00),
+    (18, "18", "IT Client Maintenance", 0, 0.00),
+    (19, "19", "IT Maintenance", 4, 1.51),
+    (20, "20", "IT Clients Project", 0, 0.00),
+    (21, "21", "Kitchen", 0, 0.00),
+    (22, "22", "KPM SCHOOL", 4, 1.70),
+    (23, "23", "Liasoning", 0, 0.00),
+    (24, "24", "MAINTENANCE", 0, 0.00),
+    (25, "25", "Marketing Dept", 0, 0.00),
+    (26, "26", "Pharmacy", 17, 9.22),
+    (27, "27", "PHYSIOTHERAPY", 0, 0.00),
+    (28, "28", "Rathinam Farm", 0, 0.00),
+    (29, "29", "RCAS", 0, 0.00),
+    (30, "30", "RGU", 52, 75.77),
+    (31, "31", "RPS School", 22, 10.76),
+    (32, "32", "RTC", 54, 164.15),
+    (33, "33", "SEZ", 0, 0.00),
+    (34, "34", "Sports Academy", 4, 0.81),
+    (35, "35", "Stores", 0, 0.00),
+    (36, "36", "TIPS Campus", 0, 0.00),
+    (37, "37", "TIPS DDU", 0, 0.00),
+    (38, "38", "Tips Kovilpalayam", 0, 0.00),
+    (39, "39", "Transport Dept", 5, 3.97),
+    (40, "40", "Wisdom campus", 0, 0.00),
+    (41, "41", "ZIA Campus", 0, 0.00),
+]
+
+
+def _ensure_purchase_summary2_table(cur):
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS purchase_summary2_entries (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            row_order INT NOT NULL DEFAULT 1,
+            sl VARCHAR(20) NOT NULL DEFAULT '',
+            department VARCHAR(150) NOT NULL DEFAULT '',
+            po_count NUMERIC(12, 2) NOT NULL DEFAULT 0,
+            po_value_lakh NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+            updated_by VARCHAR(100) DEFAULT '',
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_purchase_summary2_period
+            ON purchase_summary2_entries(period_id, row_order);
+        """
+    )
+
+
+def _fetch_purchase_summary2_rows(cur, period_id: int):
+    cur.execute(
+        """
+        SELECT id, period_id, row_order, sl, department, po_count, po_value_lakh, updated_by, updated_at
+        FROM purchase_summary2_entries
+        WHERE period_id = %s
+        ORDER BY row_order ASC, id ASC;
+        """,
+        (period_id,),
+    )
+    cols = ["id", "period_id", "row_order", "sl", "department", "po_count", "po_value_lakh", "updated_by", "updated_at"]
+    out = []
+    for r in cur.fetchall():
+        item = dict(zip(cols, r))
+        item["po_count"] = float(item["po_count"] or 0)
+        item["po_value_lakh"] = float(item["po_value_lakh"] or 0)
+        if item.get("updated_at"):
+            item["updated_at"] = item["updated_at"].isoformat()
+        out.append(item)
+    return out
+
+
+def _seed_purchase_summary2_from_last_month(cur, target_period_id: int, source_period_id: Optional[int] = None):
+    _ensure_purchase_summary2_table(cur)
+    cur.execute("SELECT COUNT(*) FROM purchase_summary2_entries WHERE period_id = %s;", (target_period_id,))
+    if cur.fetchone()[0] > 0:
+        return
+
+    src_id = source_period_id
+    if not src_id:
+        prev = _get_prev_purchase_period(cur, target_period_id)
+        if prev:
+            src_id = prev["id"]
+    if not src_id:
+        cur.execute(
+            """
+            SELECT ps2.period_id
+            FROM purchase_summary2_entries ps2
+            JOIN billing_periods bp ON bp.id = ps2.period_id
+            WHERE ps2.period_id <> %s
+            ORDER BY bp.start_date DESC, ps2.period_id DESC
+            LIMIT 1;
+            """,
+            (target_period_id,),
+        )
+        r = cur.fetchone()
+        if r:
+            src_id = r[0]
+
+    if src_id:
+        cur.execute(
+            """
+            INSERT INTO purchase_summary2_entries (
+                period_id, row_order, sl, department, po_count, po_value_lakh, updated_by
+            )
+            SELECT %s, row_order, sl, department, po_count, po_value_lakh, 'copied_last_month'
+            FROM purchase_summary2_entries
+            WHERE period_id = %s
+            ORDER BY row_order ASC, id ASC;
+            """,
+            (target_period_id, src_id),
+        )
+        if cur.rowcount > 0:
+            return
+
+    for r_ord, sl, dept, po_cnt, po_val in PURCHASE_SUMMARY2_DEFAULTS:
+        cur.execute(
+            """
+            INSERT INTO purchase_summary2_entries (
+                period_id, row_order, sl, department, po_count, po_value_lakh, updated_by
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, 'system_seed');
+            """,
+            (target_period_id, r_ord, sl, dept, po_cnt, po_val),
+        )
+
+
+class PurchaseSummary2RowIn(BaseModel):
+    sl: str = ""
+    department: str = ""
+    po_count: float = 0
+    po_value_lakh: float = 0.0
+
+
+class PurchaseSummary2SaveRequest(BaseModel):
+    period_id: int
+    rows: List[PurchaseSummary2RowIn]
+    updated_by: Optional[str] = ""
+
+
+@app.get("/api/purchase/summary2")
+def get_purchase_summary2(period_id: Optional[int] = None):
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_purchase_summary2_table(cur)
+                cur.execute(
+                    """
+                    SELECT id, period_code, period_label, start_date, end_date, is_closed
+                    FROM billing_periods
+                    WHERE module = 'purchase'
+                    ORDER BY start_date ASC, id ASC;
+                    """
+                )
+                periods = [
+                    {
+                        "id": r[0],
+                        "period_code": r[1],
+                        "period_label": r[2],
+                        "start_date": str(r[3]) if r[3] else None,
+                        "end_date": str(r[4]) if r[4] else None,
+                        "is_closed": bool(r[5]),
+                    }
+                    for r in cur.fetchall()
+                ]
+
+                target_pid = periods[-1]["id"] if (period_id is None and periods) else period_id
+                rows = []
+                previous_period = None
+                previous_rows = []
+                if target_pid is not None:
+                    _seed_purchase_summary2_from_last_month(cur, target_pid)
+                    conn.commit()
+                    rows = _fetch_purchase_summary2_rows(cur, target_pid)
+                    previous_period = _get_prev_purchase_period(cur, target_pid)
+                    if previous_period:
+                        previous_rows = _fetch_purchase_summary2_rows(cur, previous_period["id"])
+
+                total_count = sum(float(r.get("po_count") or 0) for r in rows)
+                total_value = round(sum(float(r.get("po_value_lakh") or 0) for r in rows), 2)
+
+                all_rows = {}
+                if period_id is None and periods:
+                    for p in periods:
+                        all_rows[str(p["id"])] = _fetch_purchase_summary2_rows(cur, p["id"])
+
+                return {
+                    "status": "ok",
+                    "period_id": target_pid,
+                    "page_no": 2,
+                    "summary_name": "Summary 2",
+                    "periods": periods,
+                    "rows": rows,
+                    "previous_period": previous_period,
+                    "previous_rows": previous_rows,
+                    "grand_total": {
+                        "po_count": total_count,
+                        "po_value_lakh": total_value,
+                    },
+                    "all_rows": all_rows,
+                }
+        finally:
+            db.release_db_connection(conn)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/purchase/summary2/save")
+def save_purchase_summary2(req: PurchaseSummary2SaveRequest):
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_purchase_summary2_table(cur)
+                cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s;", (req.period_id,))
+                pr = cur.fetchone()
+                if not pr:
+                    raise HTTPException(status_code=404, detail="Billing period not found")
+                if pr[0]:
+                    raise HTTPException(status_code=403, detail="This billing period is locked.")
+
+                cur.execute("DELETE FROM purchase_summary2_entries WHERE period_id = %s;", (req.period_id,))
+                for idx, row in enumerate(req.rows, start=1):
+                    cur.execute(
+                        """
+                        INSERT INTO purchase_summary2_entries (
+                            period_id, row_order, sl, department, po_count, po_value_lakh, updated_by, updated_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP);
+                        """,
+                        (
+                            req.period_id,
+                            idx,
+                            (row.sl or "").strip(),
+                            (row.department or "").strip(),
+                            float(row.po_count or 0),
+                            round(float(row.po_value_lakh or 0), 2),
+                            (req.updated_by or "").strip(),
+                        ),
+                    )
+                conn.commit()
+                saved = _fetch_purchase_summary2_rows(cur, req.period_id)
+                return {"status": "ok", "message": "Purchase Summary 2 saved", "rows": saved}
+        finally:
+            db.release_db_connection(conn)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/purchase/summary2/copy-last-month")
+def copy_purchase_summary2_last_month(req: PurchaseCopyLastMonthRequest):
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_purchase_summary2_table(cur)
+                cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s;", (req.period_id,))
+                pr = cur.fetchone()
+                if not pr:
+                    raise HTTPException(status_code=404, detail="Billing period not found")
+                if pr[0]:
+                    raise HTTPException(status_code=403, detail="This billing period is locked.")
+
+                prev = _get_prev_purchase_period(cur, req.period_id)
+                if not prev:
+                    raise HTTPException(status_code=404, detail="No previous month found to copy from")
+
+                cur.execute("DELETE FROM purchase_summary2_entries WHERE period_id = %s;", (req.period_id,))
+                _seed_purchase_summary2_from_last_month(cur, req.period_id, source_period_id=prev["id"])
+                conn.commit()
+                rows = _fetch_purchase_summary2_rows(cur, req.period_id)
+                return {
+                    "status": "ok",
+                    "message": f"Loaded Summary 2 rows from {prev['period_label']}",
+                    "previous_period": prev,
+                    "rows": rows,
+                }
+        finally:
+            db.release_db_connection(conn)
     except HTTPException:
         raise
     except Exception as e:

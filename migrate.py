@@ -795,6 +795,40 @@ MIGRATION_STEPS = [
         """
     ),
     (
+        "Purchase Operations Summary 1 Table",
+        """
+        CREATE TABLE IF NOT EXISTS purchase_summary_entries (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            page_no INT NOT NULL DEFAULT 1,
+            summary_name VARCHAR(80) NOT NULL DEFAULT 'Summary 1',
+            row_order INT NOT NULL DEFAULT 1,
+            s_no VARCHAR(20) NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            qty_value VARCHAR(80) NOT NULL DEFAULT '',
+            uom VARCHAR(40) NOT NULL DEFAULT '',
+            remarks TEXT NOT NULL DEFAULT '',
+            updated_by VARCHAR(100) DEFAULT '',
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_purchase_summary_period ON purchase_summary_entries(period_id, page_no, row_order);
+        CREATE TABLE IF NOT EXISTS purchase_summary2_entries (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            row_order INT NOT NULL DEFAULT 1,
+            sl VARCHAR(20) NOT NULL DEFAULT '',
+            department VARCHAR(150) NOT NULL DEFAULT '',
+            po_count NUMERIC(12, 2) NOT NULL DEFAULT 0,
+            po_value_lakh NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+            updated_by VARCHAR(100) DEFAULT '',
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_purchase_summary2_period ON purchase_summary2_entries(period_id, row_order);
+        """
+    ),
+    (
         "Transport Per-Fleet Separate Tables (KPM, RPS, University, Common)",
         "\n".join([
             f"""
@@ -963,6 +997,11 @@ def run_migrations():
         seed_audit_master_and_initial_data()
     except Exception as au_e:
         print(f"  [WARNING] Audit Master Seeding skipped: {au_e}")
+
+    try:
+        seed_purchase_summary_initial_data()
+    except Exception as pur_e:
+        print(f"  [WARNING] Purchase Summary Seeding skipped: {pur_e}")
 
     return True
 
@@ -1381,6 +1420,111 @@ def seed_audit_master_and_initial_data():
                 seed_audit_period_from_master(cur, audit_pid)
         conn.commit()
         print("  [OK] Audit Master Departments & Initial Oct-26 Data Seeded")
+    finally:
+        db.release_db_connection(conn)
+
+
+def seed_purchase_summary_initial_data():
+    """Seeds initial Oct'26 Purchase billing period and Summary 1 rows if empty."""
+    conn = db.get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM billing_periods WHERE module = 'purchase' AND period_code = '2026-10' ORDER BY id LIMIT 1;"
+            )
+            row = cur.fetchone()
+            if not row:
+                cur.execute(
+                    """
+                    INSERT INTO billing_periods (fiscal_year_id, period_code, period_label, start_date, end_date, operating_days, is_closed, module, branch)
+                    VALUES (1, '2026-10', 'Oct''26', '2026-10-01', '2026-10-31', 31, FALSE, 'purchase', 'all')
+                    RETURNING id;
+                    """
+                )
+                row = cur.fetchone()
+            oct_pid = row[0]
+
+            cur.execute("SELECT COUNT(*) FROM purchase_summary_entries WHERE period_id = %s AND page_no = 1;", (oct_pid,))
+            if cur.fetchone()[0] == 0:
+                summary1_rows = [
+                    (1, "1", "No. of PR received", "175", "Nos", ""),
+                    (2, "2", "No. of PR Pending", "1", "Nos", "Clarification"),
+                    (3, "2", "No. of PR closed", "174", "Nos", ""),
+                    (4, "3", "No. of PO's released for the month", "188", "Nos", ""),
+                    (5, "4", "Supply Pending PO", "19", "Nos", ""),
+                    (6, "5", "Waiting for Approval PO", "0", "Nos", ""),
+                    (7, "6", "PO released  value for the month INR", "279.13", "INR", ""),
+                    (8, "7", "Rejection (Quality issue) .......... Nos  and Cost of poor quality in INR ............../-", "0", "INR", ""),
+                    (9, "8", "Long time pending items (if any delay in delivery)..........", "0", "INR", ""),
+                ]
+                for r_ord, s_no, desc, qty_val, uom, rem in summary1_rows:
+                    cur.execute(
+                        """
+                        INSERT INTO purchase_summary_entries (
+                            period_id, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by
+                        )
+                        VALUES (%s, 1, 'Summary 1', %s, %s, %s, %s, %s, %s, 'system_seed');
+                        """,
+                        (oct_pid, r_ord, s_no, desc, qty_val, uom, rem),
+                    )
+
+            cur.execute("SELECT COUNT(*) FROM purchase_summary2_entries WHERE period_id = %s;", (oct_pid,))
+            if cur.fetchone()[0] == 0:
+                summary2_rows = [
+                    (1, "1", "Accounts Dept", 0, 0.00),
+                    (2, "2", "Admin", 0, 0.00),
+                    (3, "3", "Admission", 3, 1.41),
+                    (4, "4", "AIC RAISE", 16, 6.09),
+                    (5, "5", "Assam", 0, 0.00),
+                    (6, "6", "Bangalore Office", 0, 0.00),
+                    (7, "7", "Campus", 0, 0.00),
+                    (8, "8", "Chairman Office", 0, 0.00),
+                    (9, "9", "Control Room", 1, 0.32),
+                    (10, "10", "Electrical", 0, 0.00),
+                    (11, "11", "ERP", 0, 0.00),
+                    (12, "12", "Grand Hall", 0, 0.00),
+                    (13, "13", "Hostel", 2, 0.32),
+                    (14, "14", "House Keeping", 0, 0.00),
+                    (15, "15", "HR Dept", 4, 3.09),
+                    (16, "16", "ICT CCTV", 0, 0.00),
+                    (17, "17", "ICT RCAS", 0, 0.00),
+                    (18, "18", "IT Client Maintenance", 0, 0.00),
+                    (19, "19", "IT Maintenance", 4, 1.51),
+                    (20, "20", "IT Clients Project", 0, 0.00),
+                    (21, "21", "Kitchen", 0, 0.00),
+                    (22, "22", "KPM SCHOOL", 4, 1.70),
+                    (23, "23", "Liasoning", 0, 0.00),
+                    (24, "24", "MAINTENANCE", 0, 0.00),
+                    (25, "25", "Marketing Dept", 0, 0.00),
+                    (26, "26", "Pharmacy", 17, 9.22),
+                    (27, "27", "PHYSIOTHERAPY", 0, 0.00),
+                    (28, "28", "Rathinam Farm", 0, 0.00),
+                    (29, "29", "RCAS", 0, 0.00),
+                    (30, "30", "RGU", 52, 75.77),
+                    (31, "31", "RPS School", 22, 10.76),
+                    (32, "32", "RTC", 54, 164.15),
+                    (33, "33", "SEZ", 0, 0.00),
+                    (34, "34", "Sports Academy", 4, 0.81),
+                    (35, "35", "Stores", 0, 0.00),
+                    (36, "36", "TIPS Campus", 0, 0.00),
+                    (37, "37", "TIPS DDU", 0, 0.00),
+                    (38, "38", "Tips Kovilpalayam", 0, 0.00),
+                    (39, "39", "Transport Dept", 5, 3.97),
+                    (40, "40", "Wisdom campus", 0, 0.00),
+                    (41, "41", "ZIA Campus", 0, 0.00),
+                ]
+                for r_ord, sl, dept, po_cnt, po_val in summary2_rows:
+                    cur.execute(
+                        """
+                        INSERT INTO purchase_summary2_entries (
+                            period_id, row_order, sl, department, po_count, po_value_lakh, updated_by
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, 'system_seed');
+                        """,
+                        (oct_pid, r_ord, sl, dept, po_cnt, po_val),
+                    )
+        conn.commit()
+        print("  [OK] Purchase Summary 1 & Summary 2 Tables & Initial Oct-26 Data Seeded")
     finally:
         db.release_db_connection(conn)
 

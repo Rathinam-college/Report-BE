@@ -757,7 +757,7 @@ MIGRATION_STEPS = [
             department VARCHAR(200) NOT NULL,
             area VARCHAR(200) DEFAULT '',
             nc_description TEXT DEFAULT '',
-            severity VARCHAR(50) DEFAULT 'Minor',
+            severity VARCHAR(50) DEFAULT 'Low',
             root_cause TEXT DEFAULT '',
             corrective_action TEXT DEFAULT '',
             responsible_person VARCHAR(150) DEFAULT '',
@@ -1150,7 +1150,7 @@ def seed_audit_period_from_master(cur, target_period_id: int):
                 INSERT INTO audit_nc_tracker (
                     period_id, s_no, nc_no, department, area, nc_description, severity,
                     root_cause, corrective_action, responsible_person, target_date, closed_date, status, remarks
-                ) VALUES (%s, %s, %s, %s, '', '', 'Minor', '', '', '', '', '', '', '');
+                ) VALUES (%s, %s, %s, %s, '', '', 'Low', '', '', '', '', '', '', '');
                 """,
                 (target_period_id, row_no, f"NC-{idx + 1}", dept),
             )

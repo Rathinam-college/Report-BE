@@ -204,7 +204,7 @@ def ensure_schema_compatibility():
             department VARCHAR(200) NOT NULL,
             area VARCHAR(200) DEFAULT '',
             nc_description TEXT DEFAULT '',
-            severity VARCHAR(50) DEFAULT 'Minor',
+            severity VARCHAR(50) DEFAULT 'Low',
             root_cause TEXT DEFAULT '',
             corrective_action TEXT DEFAULT '',
             responsible_person VARCHAR(150) DEFAULT '',
@@ -6643,7 +6643,7 @@ def save_audit_nc_tracker(req: Dict[str, Any]):
                             dept,
                             str(it.get("area") or ""),
                             str(it.get("nc_description") or ""),
-                            str(it.get("severity") or "Minor"),
+                            str(it.get("severity") or "Low"),
                             str(it.get("root_cause") or ""),
                             str(it.get("corrective_action") or ""),
                             str(it.get("responsible_person") or ""),
@@ -6858,7 +6858,7 @@ def create_audit_master_department(req: Dict[str, Any]):
                                 INSERT INTO audit_nc_tracker (
                                     period_id, s_no, nc_no, department, area, nc_description, severity,
                                     root_cause, corrective_action, responsible_person, target_date, closed_date, status, remarks
-                                ) VALUES (%s, %s, %s, %s, '', '', 'Minor', '', '', '', '', '', '', '');
+                                ) VALUES (%s, %s, %s, %s, '', '', 'Low', '', '', '', '', '', '', '');
                                 """,
                                 (pid, s_no, f"NC-{nc_cnt}", department),
                             )

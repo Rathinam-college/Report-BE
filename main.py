@@ -7216,7 +7216,7 @@ def _infer_log_meta(method: str, path: str):
 
     module = "general"
     page = "Operations"
-    if "/matrix" in p or "/entries" in p or "/food" in p:
+    if "/matrix" in p or "/entries" in p or "/food" in p or "/workstation" in p:
         module = "food" if "/food" in p else "data_entry"
         page = "Data Entry / Matrix"
     elif "/hostel/daily-occupancy" in p:

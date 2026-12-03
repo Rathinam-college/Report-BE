@@ -829,6 +829,45 @@ MIGRATION_STEPS = [
         """
     ),
     (
+        "CCTV Camera Count & Offline Incident Tracker Tables",
+        """
+        CREATE TABLE IF NOT EXISTS cctv_camera_locations (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            row_order INT NOT NULL DEFAULT 1,
+            location_name VARCHAR(120) NOT NULL,
+            total_cameras INT NOT NULL DEFAULT 0,
+            base_offline INT NOT NULL DEFAULT 0,
+            header_color VARCHAR(30) DEFAULT '#14245C',
+            updated_by VARCHAR(100) DEFAULT '',
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_cctv_cam_loc_period ON cctv_camera_locations(period_id, row_order);
+
+        CREATE TABLE IF NOT EXISTS cctv_camera_incidents (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            location_name VARCHAR(120) NOT NULL,
+            offline_from DATE NOT NULL,
+            online_back_date DATE NULL,
+            offline_count INT NOT NULL DEFAULT 1,
+            remark TEXT NOT NULL DEFAULT '',
+            status VARCHAR(40) NOT NULL DEFAULT 'Resolved',
+            created_by VARCHAR(100) DEFAULT '',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_cctv_cam_inc_period ON cctv_camera_incidents(period_id, offline_from);
+
+        CREATE TABLE IF NOT EXISTS cctv_camera_holidays (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            holiday_date DATE NOT NULL,
+            label VARCHAR(120) NOT NULL DEFAULT 'HOLIDAY',
+            UNIQUE (period_id, holiday_date)
+        );
+        """
+    ),
+    (
         "Transport Per-Fleet Separate Tables (KPM, RPS, University, Common)",
         "\n".join([
             f"""

@@ -761,6 +761,14 @@ def create_period(req: PeriodCreate):
                 conn.commit()
             finally:
                 db.release_db_connection(conn)
+        elif mod == "cctv":
+            conn = db.get_db_connection()
+            try:
+                with conn.cursor() as cur:
+                    _seed_cctv_camera_locations(cur, new_period["id"])
+                conn.commit()
+            finally:
+                db.release_db_connection(conn)
         elif mod == "transport":
             # Distinct baseline initialization: if req.branch is specified (e.g. 'KPM'), ONLY initialize for that branch!
             target_branch = req.branch if (req.branch and req.branch != "all") else None
@@ -7253,6 +7261,8 @@ def _infer_log_meta(method: str, path: str):
         module, page = "purchase", "Purchase — Summary 2"
     elif "/purchase" in p:
         module, page = "purchase", "Purchase — Summary 1"
+    elif "/cctv/camera-status" in p:
+        module, page = "cctv", "CCTV — Camera Status & Offline Tracker"
     elif "/cctv" in p:
         module, page = "cctv", "CCTV — Entry / Master"
     elif "/attachments" in p:
@@ -8538,6 +8548,442 @@ def copy_purchase_summary2_last_month(req: PurchaseCopyLastMonthRequest):
                     "previous_period": prev,
                     "rows": rows,
                 }
+        finally:
+            db.release_db_connection(conn)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ==============================================================================
+# CCTV OPERATIONS — CAMERA COUNT & OFFLINE INCIDENT TRACKER (PAGE 2)
+# ==============================================================================
+
+CCTV_DEFAULT_CAMERA_LOCATIONS = [
+    (1, "Institutions Camera", 1099, 0, "#E67E22"),
+    (2, "Solar Cameras", 3, 0, "#2F6FED"),
+    (3, "SEZ Daily Camera", 123, 0, "#B78103"),
+    (4, "ZIA Camera", 29, 0, "#18A058"),
+    (5, "Race Course", 16, 0, "#0FA3A3"),
+    (6, "Farm Cameras", 4, 0, "#9333EA"),
+]
+
+
+def _ensure_cctv_camera_tables(cur):
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS cctv_camera_locations (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            row_order INT NOT NULL DEFAULT 1,
+            location_name VARCHAR(120) NOT NULL,
+            total_cameras INT NOT NULL DEFAULT 0,
+            base_offline INT NOT NULL DEFAULT 0,
+            header_color VARCHAR(30) DEFAULT '#14245C',
+            updated_by VARCHAR(100) DEFAULT '',
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_cctv_cam_loc_period ON cctv_camera_locations(period_id, row_order);
+
+        CREATE TABLE IF NOT EXISTS cctv_camera_incidents (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            location_name VARCHAR(120) NOT NULL,
+            offline_from DATE NOT NULL,
+            online_back_date DATE NULL,
+            offline_count INT NOT NULL DEFAULT 1,
+            remark TEXT NOT NULL DEFAULT '',
+            status VARCHAR(40) NOT NULL DEFAULT 'Resolved',
+            created_by VARCHAR(100) DEFAULT '',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_cctv_cam_inc_period ON cctv_camera_incidents(period_id, offline_from);
+
+        CREATE TABLE IF NOT EXISTS cctv_camera_holidays (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            holiday_date DATE NOT NULL,
+            label VARCHAR(120) NOT NULL DEFAULT 'HOLIDAY',
+            UNIQUE (period_id, holiday_date)
+        );
+        """
+    )
+
+
+def _seed_cctv_camera_locations(cur, target_period_id: int):
+    _ensure_cctv_camera_tables(cur)
+    cur.execute("SELECT COUNT(*) FROM cctv_camera_locations WHERE period_id = %s;", (target_period_id,))
+    if cur.fetchone()[0] > 0:
+        return
+
+    cur.execute(
+        """
+        SELECT cl.period_id
+        FROM cctv_camera_locations cl
+        JOIN billing_periods bp ON bp.id = cl.period_id
+        WHERE cl.period_id <> %s
+        ORDER BY bp.start_date DESC, cl.period_id DESC
+        LIMIT 1;
+        """,
+        (target_period_id,),
+    )
+    prev = cur.fetchone()
+    if prev:
+        cur.execute(
+            """
+            INSERT INTO cctv_camera_locations (period_id, row_order, location_name, total_cameras, base_offline, header_color, updated_by)
+            SELECT %s, row_order, location_name, total_cameras, base_offline, header_color, 'copied_last_month'
+            FROM cctv_camera_locations
+            WHERE period_id = %s
+            ORDER BY row_order ASC, id ASC;
+            """,
+            (target_period_id, prev[0]),
+        )
+        if cur.rowcount > 0:
+            return
+
+    for r_ord, loc_name, tot, base_off, h_col in CCTV_DEFAULT_CAMERA_LOCATIONS:
+        cur.execute(
+            """
+            INSERT INTO cctv_camera_locations (period_id, row_order, location_name, total_cameras, base_offline, header_color, updated_by)
+            VALUES (%s, %s, %s, %s, %s, %s, 'system_seed');
+            """,
+            (target_period_id, r_ord, loc_name, tot, base_off, h_col),
+        )
+
+
+def _build_cctv_daily_matrix(start_date, end_date, locations, incidents, holidays):
+    from datetime import timedelta
+
+    holiday_map = {str(h["holiday_date"]): h["label"] for h in holidays}
+    daily_rows = []
+    if not start_date or not end_date:
+        return daily_rows
+
+    curr = start_date
+    while curr <= end_date:
+        d_str = curr.isoformat()
+        is_sunday = curr.weekday() == 6
+        holiday_label = holiday_map.get(d_str) or ("SUNDAY" if is_sunday else None)
+
+        if holiday_label:
+            daily_rows.append({
+                "date": d_str,
+                "is_holiday": True,
+                "holiday_label": holiday_label,
+                "locations": [],
+                "total_status": None,
+                "incidents": [],
+            })
+        else:
+            day_locs = []
+            day_incidents = []
+            tot_all = 0
+            on_all = 0
+            off_all = 0
+
+            for inc in incidents:
+                inc_from = inc["offline_from_date"]
+                inc_back = inc["online_back_date_obj"]
+                if inc_from <= curr and (inc_back is None or curr < inc_back):
+                    day_incidents.append({
+                        "location_name": inc["location_name"],
+                        "offline_count": inc["offline_count"],
+                        "remark": inc["remark"],
+                        "status": inc["status"],
+                    })
+
+            for loc in locations:
+                t_cam = int(loc["total_cameras"] or 0)
+                inc_off = sum(
+                    int(inc["offline_count"] or 0)
+                    for inc in day_incidents
+                    if inc["location_name"].strip().lower() == loc["location_name"].strip().lower()
+                )
+                off_cnt = min(t_cam, int(loc["base_offline"] or 0) + inc_off)
+                on_cnt = max(0, t_cam - off_cnt)
+                tot_all += t_cam
+                on_all += on_cnt
+                off_all += off_cnt
+                day_locs.append({
+                    "location_name": loc["location_name"],
+                    "total": t_cam,
+                    "online": on_cnt,
+                    "offline": off_cnt,
+                })
+
+            daily_rows.append({
+                "date": d_str,
+                "is_holiday": False,
+                "holiday_label": None,
+                "locations": day_locs,
+                "total_status": {"total": tot_all, "online": on_all, "offline": off_all},
+                "incidents": day_incidents,
+            })
+        curr += timedelta(days=1)
+    return daily_rows
+
+
+def _fetch_cctv_camera_payload(cur, target_pid: int):
+    _seed_cctv_camera_locations(cur, target_pid)
+    cur.execute(
+        "SELECT id, period_code, period_label, start_date, end_date, is_closed FROM billing_periods WHERE id = %s;",
+        (target_pid,),
+    )
+    p_row = cur.fetchone()
+    if not p_row:
+        raise HTTPException(status_code=404, detail="Billing period not found")
+
+    cur.execute(
+        """
+        SELECT id, location_name, total_cameras, base_offline, header_color
+        FROM cctv_camera_locations
+        WHERE period_id = %s
+        ORDER BY row_order ASC, id ASC;
+        """,
+        (target_pid,),
+    )
+    locations = [
+        {
+            "id": r[0],
+            "location_name": r[1],
+            "total_cameras": int(r[2] or 0),
+            "base_offline": int(r[3] or 0),
+            "header_color": r[4] or "#14245C",
+        }
+        for r in cur.fetchall()
+    ]
+
+    cur.execute(
+        """
+        SELECT id, location_name, offline_from, online_back_date, offline_count, remark, status
+        FROM cctv_camera_incidents
+        WHERE period_id = %s
+        ORDER BY offline_from ASC, id ASC;
+        """,
+        (target_pid,),
+    )
+    incidents_raw = cur.fetchall()
+    incidents = []
+    incidents_calc = []
+    for r in incidents_raw:
+        off_from = r[2]
+        on_back = r[3]
+        days_off = ((on_back - off_from).days) if (off_from and on_back and on_back >= off_from) else None
+        incidents.append({
+            "id": r[0],
+            "location_name": r[1],
+            "offline_from": off_from.isoformat() if off_from else "",
+            "online_back_date": on_back.isoformat() if on_back else "",
+            "offline_count": int(r[4] or 1),
+            "days_offline": days_off,
+            "remark": r[5] or "",
+            "status": r[6] or ("Resolved" if on_back else "Still Offline"),
+        })
+        incidents_calc.append({
+            "location_name": r[1],
+            "offline_from_date": off_from,
+            "online_back_date_obj": on_back,
+            "offline_count": int(r[4] or 1),
+            "remark": r[5] or "",
+            "status": r[6] or ("Resolved" if on_back else "Still Offline"),
+        })
+
+    cur.execute(
+        "SELECT id, holiday_date, label FROM cctv_camera_holidays WHERE period_id = %s ORDER BY holiday_date ASC;",
+        (target_pid,),
+    )
+    holidays = [
+        {"id": r[0], "holiday_date": r[1].isoformat(), "label": r[2]}
+        for r in cur.fetchall()
+    ]
+
+    daily_matrix = _build_cctv_daily_matrix(p_row[3], p_row[4], locations, incidents_calc, holidays)
+    return {
+        "period": {
+            "id": p_row[0],
+            "period_code": p_row[1],
+            "period_label": p_row[2],
+            "start_date": p_row[3].isoformat() if p_row[3] else None,
+            "end_date": p_row[4].isoformat() if p_row[4] else None,
+            "is_closed": bool(p_row[5]),
+        },
+        "locations": locations,
+        "incidents": incidents,
+        "holidays": holidays,
+        "daily_matrix": daily_matrix,
+    }
+
+
+class CctvCameraLocationIn(BaseModel):
+    location_name: str
+    total_cameras: int = 0
+    base_offline: int = 0
+    header_color: str = "#14245C"
+
+
+class CctvCameraIncidentIn(BaseModel):
+    location_name: str
+    offline_from: str
+    online_back_date: Optional[str] = None
+    offline_count: int = 1
+    remark: str = ""
+    status: str = "Resolved"
+
+
+class CctvCameraHolidayIn(BaseModel):
+    holiday_date: str
+    label: str = "HOLIDAY"
+
+
+class CctvCameraStatusSaveRequest(BaseModel):
+    period_id: int
+    locations: List[CctvCameraLocationIn]
+    incidents: List[CctvCameraIncidentIn] = []
+    holidays: List[CctvCameraHolidayIn] = []
+    updated_by: Optional[str] = ""
+
+
+@app.get("/api/cctv/camera-status")
+def get_cctv_camera_status(period_id: Optional[int] = None):
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_cctv_camera_tables(cur)
+                cur.execute(
+                    """
+                    SELECT id, period_code, period_label, start_date, end_date, is_closed
+                    FROM billing_periods
+                    WHERE module = 'cctv'
+                    ORDER BY start_date ASC, id ASC;
+                    """
+                )
+                periods = [
+                    {
+                        "id": r[0],
+                        "period_code": r[1],
+                        "period_label": r[2],
+                        "start_date": str(r[3]) if r[3] else None,
+                        "end_date": str(r[4]) if r[4] else None,
+                        "is_closed": bool(r[5]),
+                    }
+                    for r in cur.fetchall()
+                ]
+                target_pid = periods[-1]["id"] if (period_id is None and periods) else period_id
+                if target_pid is None:
+                    return {"status": "ok", "periods": periods, "locations": [], "incidents": [], "holidays": [], "daily_matrix": []}
+                payload = _fetch_cctv_camera_payload(cur, target_pid)
+                cur.execute(
+                    """
+                    SELECT ci.id, ci.period_id, bp.period_label, ci.location_name, ci.offline_from, ci.online_back_date, ci.offline_count, ci.remark, ci.status
+                    FROM cctv_camera_incidents ci
+                    JOIN billing_periods bp ON bp.id = ci.period_id
+                    WHERE bp.module = 'cctv'
+                    ORDER BY ci.offline_from DESC, ci.id DESC;
+                    """
+                )
+                all_incidents = []
+                incident_counts_by_period = {}
+                for ir in cur.fetchall():
+                    pid_str = str(ir[1])
+                    incident_counts_by_period[pid_str] = incident_counts_by_period.get(pid_str, 0) + 1
+                    off_f, on_b = ir[4], ir[5]
+                    days_off = ((on_b - off_f).days) if (off_f and on_b and on_b >= off_f) else None
+                    all_incidents.append({
+                        "id": ir[0],
+                        "period_id": ir[1],
+                        "period_label": ir[2],
+                        "location_name": ir[3],
+                        "offline_from": off_f.isoformat() if off_f else "",
+                        "online_back_date": on_b.isoformat() if on_b else "",
+                        "offline_count": int(ir[6] or 1),
+                        "days_offline": days_off,
+                        "remark": ir[7] or "",
+                        "status": ir[8] or ("Resolved" if on_b else "Still Offline"),
+                    })
+                conn.commit()
+                return {
+                    "status": "ok",
+                    "periods": periods,
+                    "all_incidents": all_incidents,
+                    "incident_counts_by_period": incident_counts_by_period,
+                    **payload,
+                }
+        finally:
+            db.release_db_connection(conn)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/cctv/camera-status/save")
+def save_cctv_camera_status(req: CctvCameraStatusSaveRequest):
+    from datetime import date as dt_date
+
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_cctv_camera_tables(cur)
+                cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s;", (req.period_id,))
+                pr = cur.fetchone()
+                if not pr:
+                    raise HTTPException(status_code=404, detail="Billing period not found")
+                if pr[0]:
+                    raise HTTPException(status_code=403, detail="This billing period is locked.")
+
+                cur.execute("DELETE FROM cctv_camera_locations WHERE period_id = %s;", (req.period_id,))
+                for idx, loc in enumerate(req.locations, start=1):
+                    name = (loc.location_name or "").strip()
+                    if not name:
+                        continue
+                    cur.execute(
+                        """
+                        INSERT INTO cctv_camera_locations (period_id, row_order, location_name, total_cameras, base_offline, header_color, updated_by, updated_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP);
+                        """,
+                        (req.period_id, idx, name, int(loc.total_cameras or 0), int(loc.base_offline or 0), loc.header_color or "#14245C", req.updated_by or ""),
+                    )
+
+                cur.execute("DELETE FROM cctv_camera_incidents WHERE period_id = %s;", (req.period_id,))
+                for inc in req.incidents:
+                    loc_name = (inc.location_name or "").strip()
+                    off_from_str = (inc.offline_from or "").strip()
+                    if not loc_name or not off_from_str:
+                        continue
+                    off_from_d = dt_date.fromisoformat(off_from_str[:10])
+                    on_back_str = (inc.online_back_date or "").strip()
+                    on_back_d = dt_date.fromisoformat(on_back_str[:10]) if on_back_str else None
+                    st = (inc.status or "").strip() or ("Resolved" if on_back_d else "Still Offline")
+                    cur.execute(
+                        """
+                        INSERT INTO cctv_camera_incidents (period_id, location_name, offline_from, online_back_date, offline_count, remark, status, created_by)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s);
+                        """,
+                        (req.period_id, loc_name, off_from_d, on_back_d, max(1, int(inc.offline_count or 1)), (inc.remark or "").strip(), st, req.updated_by or ""),
+                    )
+
+                cur.execute("DELETE FROM cctv_camera_holidays WHERE period_id = %s;", (req.period_id,))
+                for hol in req.holidays:
+                    hd_str = (hol.holiday_date or "").strip()
+                    if not hd_str:
+                        continue
+                    hd_d = dt_date.fromisoformat(hd_str[:10])
+                    cur.execute(
+                        """
+                        INSERT INTO cctv_camera_holidays (period_id, holiday_date, label)
+                        VALUES (%s, %s, %s)
+                        ON CONFLICT (period_id, holiday_date) DO UPDATE SET label = EXCLUDED.label;
+                        """,
+                        (req.period_id, hd_d, (hol.label or "HOLIDAY").strip().upper()),
+                    )
+
+                conn.commit()
+                payload = _fetch_cctv_camera_payload(cur, req.period_id)
+                return {"status": "ok", "message": "CCTV Camera Status & Offline Tracker saved", **payload}
         finally:
             db.release_db_connection(conn)
     except HTTPException:

@@ -1052,9 +1052,9 @@ def run_migrations():
         print(f"  [WARNING] Purchase Summary Seeding skipped: {pur_e}")
 
     try:
-        seed_cctv_nov_2026_camera_status()
+        seed_cctv_aug_to_nov_2026_camera_status()
     except Exception as cc_e:
-        print(f"  [WARNING] CCTV Nov-26 Camera Status Seeding skipped: {cc_e}")
+        print(f"  [WARNING] CCTV Aug-Nov 2026 Camera Status Seeding skipped: {cc_e}")
 
     return True
 
@@ -1696,116 +1696,205 @@ def sync_all_transport_fleet_tables():
         db.release_db_connection(conn)
 
 
-def seed_cctv_nov_2026_camera_status():
-    """Seed exact November 2026 CCTV camera daily status, holidays, overrides, and incidents."""
+def seed_cctv_aug_to_nov_2026_camera_status():
+    """Seed exact Aug-Nov 2026 CCTV camera daily status, holidays, overrides, and incidents."""
     conn = db.get_db_connection()
     try:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT id FROM billing_periods
-                WHERE module = 'cctv' AND start_date = '2026-11-01'
-                ORDER BY id ASC LIMIT 1;
-                """
-            )
-            row = cur.fetchone()
-            if not row:
-                return
-            nov_pid = row[0]
+        month_specs = [
+            {
+                "start_date": "2026-08-01",
+                "tag": "aug_2026_seed",
+                "locations": [
+                    (1, "Institutions Camera", 1014, 17, "#E67E22"),
+                    (2, "Prama Cameras", 18, 0, "#3B82F6"),
+                    (3, "SEZ Daily Camera", 123, 1, "#D97706"),
+                    (4, "ZIA Camera", 29, 0, "#10B981"),
+                ],
+                "holidays": [],
+                "incidents": [
+                    ("SEZ Daily Camera", "2026-08-01", "2026-08-07", 3, "3 additional SEZ cameras offline (Aug 1-6)", "Resolved"),
+                ],
+                "overrides": [
+                    ("Institutions Camera", d, 1009)
+                    for d in ["2026-08-01", "2026-08-03", "2026-08-04", "2026-08-05", "2026-08-06", "2026-08-07"]
+                ] + [
+                    ("Institutions Camera", d, 1010)
+                    for d in ["2026-08-08", "2026-08-15", "2026-08-17", "2026-08-18"]
+                ] + [
+                    ("Institutions Camera", d, 1015)
+                    for d in ["2026-08-19", "2026-08-20", "2026-08-21", "2026-08-22"]
+                ],
+            },
+            {
+                "start_date": "2026-09-01",
+                "tag": "sep_2026_seed",
+                "locations": [
+                    (1, "Institutions Camera", 1041, 17, "#E67E22"),
+                    (2, "Solar Cameras", 3, 0, "#3B82F6"),
+                    (3, "SEZ Daily Camera", 123, 1, "#D97706"),
+                    (4, "ZIA Camera", 29, 0, "#10B981"),
+                    (5, "Race Course", 16, 0, "#06B6D4"),
+                    (6, "Farm Cameras", 4, 0, "#9333EA"),
+                ],
+                "holidays": [],
+                "incidents": [
+                    ("ZIA Camera", "2026-09-26", None, 1, "1 ZIA camera offline from 26-09-2026", "Still Offline"),
+                ],
+                "overrides": [
+                    ("Institutions Camera", "2026-09-01", 1014),
+                ] + [
+                    ("Institutions Camera", d, 1040)
+                    for d in ["2026-09-23", "2026-09-24", "2026-09-25", "2026-09-26", "2026-09-28", "2026-09-29", "2026-09-30"]
+                ],
+            },
+            {
+                "start_date": "2026-10-01",
+                "tag": "oct_2026_seed",
+                "locations": [
+                    (1, "Institutions Camera", 1099, 17, "#E67E22"),
+                    (2, "Solar Cameras", 3, 0, "#3B82F6"),
+                    (3, "SEZ Daily Camera", 123, 1, "#D97706"),
+                    (4, "ZIA Camera", 29, 1, "#10B981"),
+                    (5, "Race Course", 16, 0, "#06B6D4"),
+                    (6, "Farm Cameras", 4, 0, "#9333EA"),
+                ],
+                "holidays": [
+                    ("2026-10-02", "PUBLIC HOLIDAY"),
+                    ("2026-10-19", "AYUTHA POOJA HOLIDAY"),
+                    ("2026-10-20", "SARASWATHY POOJA HOLIDAY"),
+                ],
+                "incidents": [],
+                "overrides": [
+                    ("Institutions Camera", d, 1040)
+                    for d in ["2026-10-01", "2026-10-03", "2026-10-05", "2026-10-06", "2026-10-07"]
+                ] + [
+                    ("Institutions Camera", d, 1085)
+                    for d in ["2026-10-08", "2026-10-09"]
+                ] + [
+                    ("Institutions Camera", d, 1087)
+                    for d in ["2026-10-10", "2026-10-12", "2026-10-13"]
+                ] + [
+                    ("Institutions Camera", d, 1084)
+                    for d in ["2026-10-14", "2026-10-15"]
+                ] + [
+                    ("Institutions Camera", "2026-10-16", 1082),
+                ] + [
+                    ("Institutions Camera", d, 1096)
+                    for d in ["2026-10-17", "2026-10-21", "2026-10-22", "2026-10-23", "2026-10-24"]
+                ],
+            },
+            {
+                "start_date": "2026-11-01",
+                "tag": "nov_2026_seed",
+                "locations": [
+                    (1, "Institutions Camera", 1090, 17, "#E67E22"),
+                    (2, "Solar Cameras", 3, 0, "#3B82F6"),
+                    (3, "SEZ Daily Camera", 123, 1, "#D97706"),
+                    (4, "ZIA Camera", 29, 1, "#10B981"),
+                    (5, "Race Course", 16, 0, "#06B6D4"),
+                    (6, "Farm Cameras", 4, 0, "#9333EA"),
+                ],
+                "holidays": [
+                    ("2026-11-08", "DIWALI HOLIDAY"),
+                    ("2026-11-09", "DIWALI HOLIDAY"),
+                ],
+                "incidents": [
+                    ("SEZ Daily Camera", "2026-11-30", None, 36, "DUE TO CONSTRUCTION WORK MANY CAMERAS OFFLINE IN SEZ", "Still Offline"),
+                ],
+                "overrides": [
+                    ("Institutions Camera", d, 1099)
+                    for d in ["2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05", "2026-11-06", "2026-11-07", "2026-11-10"]
+                ] + [
+                    ("Institutions Camera", d, 1098)
+                    for d in ["2026-11-11", "2026-11-12", "2026-11-13"]
+                ] + [
+                    ("Institutions Camera", d, 1087)
+                    for d in ["2026-11-17", "2026-11-18"]
+                ] + [
+                    ("Institutions Camera", d, 1088)
+                    for d in ["2026-11-19", "2026-11-20"]
+                ],
+            },
+        ]
 
-            nov_locations = [
-                (1, "Institutions Camera", 1090, 17, "#E67E22"),
-                (2, "Solar Cameras", 3, 0, "#3B82F6"),
-                (3, "SEZ Daily Camera", 123, 1, "#D97706"),
-                (4, "ZIA Camera", 29, 1, "#10B981"),
-                (5, "Race Course", 16, 0, "#06B6D4"),
-                (6, "Farm Cameras", 4, 0, "#9333EA"),
-            ]
-            for r_ord, loc_name, tot, base_off, h_col in nov_locations:
+        with conn.cursor() as cur:
+            for spec in month_specs:
                 cur.execute(
                     """
-                    SELECT id FROM cctv_camera_locations
-                    WHERE period_id = %s AND LOWER(TRIM(location_name)) = LOWER(%s)
-                    LIMIT 1;
+                    SELECT id FROM billing_periods
+                    WHERE module = 'cctv' AND start_date = %s
+                    ORDER BY id ASC LIMIT 1;
                     """,
-                    (nov_pid, loc_name),
+                    (spec["start_date"],),
                 )
-                existing = cur.fetchone()
-                if existing:
-                    cur.execute(
-                        """
-                        UPDATE cctv_camera_locations
-                        SET row_order = %s, total_cameras = %s, base_offline = %s, header_color = %s, updated_by = 'nov_2026_seed'
-                        WHERE id = %s;
-                        """,
-                        (r_ord, tot, base_off, h_col, existing[0]),
-                    )
-                else:
+                row = cur.fetchone()
+                if not row:
+                    continue
+                pid = row[0]
+
+                cur.execute("DELETE FROM cctv_camera_locations WHERE period_id = %s;", (pid,))
+                for r_ord, loc_name, tot, base_off, h_col in spec["locations"]:
                     cur.execute(
                         """
                         INSERT INTO cctv_camera_locations (
                             period_id, row_order, location_name, total_cameras, base_offline, header_color, updated_by
-                        ) VALUES (%s, %s, %s, %s, %s, %s, 'nov_2026_seed');
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s);
                         """,
-                        (nov_pid, r_ord, loc_name, tot, base_off, h_col),
+                        (pid, r_ord, loc_name, tot, base_off, h_col, spec["tag"]),
                     )
 
-            for h_date, h_label in [("2026-11-08", "DIWALI HOLIDAY"), ("2026-11-09", "DIWALI HOLIDAY")]:
-                cur.execute(
-                    """
-                    INSERT INTO cctv_camera_holidays (period_id, holiday_date, label)
-                    VALUES (%s, %s, %s)
-                    ON CONFLICT (period_id, holiday_date) DO UPDATE SET label = EXCLUDED.label;
-                    """,
-                    (nov_pid, h_date, h_label),
-                )
+                for h_date, h_label in spec["holidays"]:
+                    cur.execute(
+                        """
+                        INSERT INTO cctv_camera_holidays (period_id, holiday_date, label)
+                        VALUES (%s, %s, %s)
+                        ON CONFLICT (period_id, holiday_date) DO UPDATE SET label = EXCLUDED.label;
+                        """,
+                        (pid, h_date, h_label),
+                    )
 
-            cur.execute(
-                """
-                SELECT id FROM cctv_camera_incidents
-                WHERE period_id = %s AND LOWER(TRIM(location_name)) = 'sez daily camera'
-                  AND offline_from = '2026-11-30'
-                LIMIT 1;
-                """,
-                (nov_pid,),
-            )
-            inc_row = cur.fetchone()
-            sez_remark = "DUE TO CONSTRUCTION WORK MANY CAMERAS OFFLINE IN SEZ"
-            if inc_row:
-                cur.execute(
-                    "UPDATE cctv_camera_incidents SET offline_count = 36, remark = %s, status = 'Still Offline' WHERE id = %s;",
-                    (sez_remark, inc_row[0]),
-                )
-            else:
-                cur.execute(
-                    """
-                    INSERT INTO cctv_camera_incidents (
-                        period_id, location_name, offline_from, online_back_date, offline_count, remark, status, created_by
-                    ) VALUES (%s, 'SEZ Daily Camera', '2026-11-30', NULL, 36, %s, 'Still Offline', 'nov_2026_seed');
-                    """,
-                    (nov_pid, sez_remark),
-                )
+                for loc_name, off_from, on_back, off_cnt, rem, st in spec["incidents"]:
+                    cur.execute(
+                        """
+                        SELECT id FROM cctv_camera_incidents
+                        WHERE period_id = %s AND LOWER(TRIM(location_name)) = LOWER(%s)
+                          AND offline_from = %s
+                        LIMIT 1;
+                        """,
+                        (pid, loc_name, off_from),
+                    )
+                    ex = cur.fetchone()
+                    if ex:
+                        cur.execute(
+                            """
+                            UPDATE cctv_camera_incidents
+                            SET online_back_date = %s, offline_count = %s, remark = %s, status = %s
+                            WHERE id = %s;
+                            """,
+                            (on_back, off_cnt, rem, st, ex[0]),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            INSERT INTO cctv_camera_incidents (
+                                period_id, location_name, offline_from, online_back_date, offline_count, remark, status, created_by
+                            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s);
+                            """,
+                            (pid, loc_name, off_from, on_back, off_cnt, rem, st, spec["tag"]),
+                        )
 
-            inst_overrides = [
-                ("2026-11-02", 1099), ("2026-11-03", 1099), ("2026-11-04", 1099),
-                ("2026-11-05", 1099), ("2026-11-06", 1099), ("2026-11-07", 1099),
-                ("2026-11-10", 1099),
-                ("2026-11-11", 1098), ("2026-11-12", 1098), ("2026-11-13", 1098),
-                ("2026-11-17", 1087), ("2026-11-18", 1087),
-                ("2026-11-19", 1088), ("2026-11-20", 1088),
-            ]
-            for ov_date, ov_tot in inst_overrides:
-                cur.execute(
-                    """
-                    INSERT INTO cctv_camera_daily_overrides (period_id, override_date, location_name, total_cameras)
-                    VALUES (%s, %s, 'Institutions Camera', %s)
-                    ON CONFLICT (period_id, override_date, location_name)
-                    DO UPDATE SET total_cameras = EXCLUDED.total_cameras;
-                    """,
-                    (nov_pid, ov_date, ov_tot),
-                )
+                for loc_name, ov_date, ov_tot in spec["overrides"]:
+                    cur.execute(
+                        """
+                        INSERT INTO cctv_camera_daily_overrides (period_id, override_date, location_name, total_cameras)
+                        VALUES (%s, %s, %s, %s)
+                        ON CONFLICT (period_id, override_date, location_name)
+                        DO UPDATE SET total_cameras = EXCLUDED.total_cameras;
+                        """,
+                        (pid, ov_date, loc_name, ov_tot),
+                    )
         conn.commit()
-        print("  [OK] Nov 2026 CCTV Camera Status Seeded & Verified")
+        print("  [OK] Aug-Nov 2026 CCTV Camera Status Seeded & Verified")
     except Exception:
         try:
             conn.rollback()

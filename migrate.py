@@ -1769,14 +1769,21 @@ def seed_cctv_nov_2026_camera_status():
                 """,
                 (nov_pid,),
             )
-            if not cur.fetchone():
+            inc_row = cur.fetchone()
+            sez_remark = "DUE TO CONSTRUCTION WORK MANY CAMERAS OFFLINE IN SEZ"
+            if inc_row:
+                cur.execute(
+                    "UPDATE cctv_camera_incidents SET offline_count = 36, remark = %s, status = 'Still Offline' WHERE id = %s;",
+                    (sez_remark, inc_row[0]),
+                )
+            else:
                 cur.execute(
                     """
                     INSERT INTO cctv_camera_incidents (
                         period_id, location_name, offline_from, online_back_date, offline_count, remark, status, created_by
-                    ) VALUES (%s, 'SEZ Daily Camera', '2026-11-30', NULL, 36, '36 additional cameras offline on 30-11-2026 (total 37 offline)', 'Still Offline', 'nov_2026_seed');
+                    ) VALUES (%s, 'SEZ Daily Camera', '2026-11-30', NULL, 36, %s, 'Still Offline', 'nov_2026_seed');
                     """,
-                    (nov_pid,),
+                    (nov_pid, sez_remark),
                 )
 
             inst_overrides = [

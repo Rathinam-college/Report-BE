@@ -180,6 +180,7 @@ def ensure_schema_compatibility():
             sick_bay VARCHAR(30) DEFAULT '',
             library VARCHAR(30) DEFAULT '',
             total_score NUMERIC(10,2) DEFAULT 0.0,
+            max_score NUMERIC(10,2) DEFAULT NULL,
             score_pct NUMERIC(6,2) DEFAULT 0.0,
             updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
@@ -300,6 +301,7 @@ def ensure_schema_compatibility():
         "ALTER TABLE transport_census_common ADD COLUMN IF NOT EXISTS parking_fastag NUMERIC(14, 2) DEFAULT 0.00;",
         "ALTER TABLE transport_vehicle_entries ADD COLUMN IF NOT EXISTS cctv_replacement NUMERIC(15, 2) DEFAULT 0.0;",
         "ALTER TABLE audit_non_academic_reports ADD COLUMN IF NOT EXISTS remarks TEXT DEFAULT '';",
+        "ALTER TABLE audit_non_academic_reports ADD COLUMN IF NOT EXISTS max_score NUMERIC(10,2) DEFAULT NULL;",
         """
         CREATE TABLE IF NOT EXISTS hostel_daily_institute_occupancy (
             id SERIAL PRIMARY KEY,
@@ -6505,7 +6507,21 @@ def save_audit_non_academic_report(req: Dict[str, Any]):
                             except ValueError:
                                 pass
                     calc_total = sum(num_vals) if num_vals else float(it.get("total_score") or 0)
-                    calc_pct = round((calc_total / (len(num_vals) * 100.0)) * 100.0, 2) if num_vals else float(it.get("score_pct") or 0)
+                    raw_max = str(it.get("max_score") if it.get("max_score") is not None else "").strip()
+                    max_score_val = None
+                    if raw_max:
+                        try:
+                            parsed_max = float(raw_max)
+                            if parsed_max > 0:
+                                max_score_val = parsed_max
+                        except ValueError:
+                            max_score_val = None
+                    if max_score_val and calc_total > 0:
+                        calc_pct = round((calc_total / max_score_val) * 100.0, 2)
+                    elif num_vals:
+                        calc_pct = round((calc_total / (len(num_vals) * 100.0)) * 100.0, 2)
+                    else:
+                        calc_pct = float(it.get("score_pct") or 0)
 
                     cur.execute(
                         """
@@ -6513,9 +6529,9 @@ def save_audit_non_academic_report(req: Dict[str, Any]):
                             period_id, s_no, department, auditees,
                             admin_score, maintenance_support, equipment_maintenance,
                             cafeteria, site_infra, transport, security,
-                            restroom, sick_bay, library, total_score, score_pct, remarks, updated_at
+                            restroom, sick_bay, library, total_score, max_score, score_pct, remarks, updated_at
                         )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP);
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP);
                         """,
                         (
                             int(period_id),
@@ -6533,6 +6549,7 @@ def save_audit_non_academic_report(req: Dict[str, Any]):
                             str(it.get("sick_bay") or ""),
                             str(it.get("library") or ""),
                             calc_total,
+                            max_score_val,
                             calc_pct,
                             str(it.get("remarks") or ""),
                         ),

@@ -865,6 +865,15 @@ MIGRATION_STEPS = [
             label VARCHAR(120) NOT NULL DEFAULT 'HOLIDAY',
             UNIQUE (period_id, holiday_date)
         );
+
+        CREATE TABLE IF NOT EXISTS cctv_camera_daily_overrides (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            override_date DATE NOT NULL,
+            location_name VARCHAR(120) NOT NULL,
+            total_cameras INT NOT NULL DEFAULT 0,
+            UNIQUE (period_id, override_date, location_name)
+        );
         """
     ),
     (
@@ -1041,6 +1050,11 @@ def run_migrations():
         seed_purchase_summary_initial_data()
     except Exception as pur_e:
         print(f"  [WARNING] Purchase Summary Seeding skipped: {pur_e}")
+
+    try:
+        seed_cctv_nov_2026_camera_status()
+    except Exception as cc_e:
+        print(f"  [WARNING] CCTV Nov-26 Camera Status Seeding skipped: {cc_e}")
 
     return True
 
@@ -1672,6 +1686,119 @@ def sync_all_transport_fleet_tables():
         conn.commit()
         print("  [OK] Synced & Filtered All 16 Per-Fleet Transport Tables:", summary)
         return summary
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        db.release_db_connection(conn)
+
+
+def seed_cctv_nov_2026_camera_status():
+    """Seed exact November 2026 CCTV camera daily status, holidays, overrides, and incidents."""
+    conn = db.get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id FROM billing_periods
+                WHERE module = 'cctv' AND start_date = '2026-11-01'
+                ORDER BY id ASC LIMIT 1;
+                """
+            )
+            row = cur.fetchone()
+            if not row:
+                return
+            nov_pid = row[0]
+
+            nov_locations = [
+                (1, "Institutions Camera", 1090, 17, "#E67E22"),
+                (2, "Solar Cameras", 3, 0, "#3B82F6"),
+                (3, "SEZ Daily Camera", 123, 1, "#D97706"),
+                (4, "ZIA Camera", 29, 1, "#10B981"),
+                (5, "Race Course", 16, 0, "#06B6D4"),
+                (6, "Farm Cameras", 4, 0, "#9333EA"),
+            ]
+            for r_ord, loc_name, tot, base_off, h_col in nov_locations:
+                cur.execute(
+                    """
+                    SELECT id FROM cctv_camera_locations
+                    WHERE period_id = %s AND LOWER(TRIM(location_name)) = LOWER(%s)
+                    LIMIT 1;
+                    """,
+                    (nov_pid, loc_name),
+                )
+                existing = cur.fetchone()
+                if existing:
+                    cur.execute(
+                        """
+                        UPDATE cctv_camera_locations
+                        SET row_order = %s, total_cameras = %s, base_offline = %s, header_color = %s, updated_by = 'nov_2026_seed'
+                        WHERE id = %s;
+                        """,
+                        (r_ord, tot, base_off, h_col, existing[0]),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        INSERT INTO cctv_camera_locations (
+                            period_id, row_order, location_name, total_cameras, base_offline, header_color, updated_by
+                        ) VALUES (%s, %s, %s, %s, %s, %s, 'nov_2026_seed');
+                        """,
+                        (nov_pid, r_ord, loc_name, tot, base_off, h_col),
+                    )
+
+            for h_date, h_label in [("2026-11-08", "DIWALI HOLIDAY"), ("2026-11-09", "DIWALI HOLIDAY")]:
+                cur.execute(
+                    """
+                    INSERT INTO cctv_camera_holidays (period_id, holiday_date, label)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (period_id, holiday_date) DO UPDATE SET label = EXCLUDED.label;
+                    """,
+                    (nov_pid, h_date, h_label),
+                )
+
+            cur.execute(
+                """
+                SELECT id FROM cctv_camera_incidents
+                WHERE period_id = %s AND LOWER(TRIM(location_name)) = 'sez daily camera'
+                  AND offline_from = '2026-11-30'
+                LIMIT 1;
+                """,
+                (nov_pid,),
+            )
+            if not cur.fetchone():
+                cur.execute(
+                    """
+                    INSERT INTO cctv_camera_incidents (
+                        period_id, location_name, offline_from, online_back_date, offline_count, remark, status, created_by
+                    ) VALUES (%s, 'SEZ Daily Camera', '2026-11-30', NULL, 36, '36 additional cameras offline on 30-11-2026 (total 37 offline)', 'Still Offline', 'nov_2026_seed');
+                    """,
+                    (nov_pid,),
+                )
+
+            inst_overrides = [
+                ("2026-11-02", 1099), ("2026-11-03", 1099), ("2026-11-04", 1099),
+                ("2026-11-05", 1099), ("2026-11-06", 1099), ("2026-11-07", 1099),
+                ("2026-11-10", 1099),
+                ("2026-11-11", 1098), ("2026-11-12", 1098), ("2026-11-13", 1098),
+                ("2026-11-17", 1087), ("2026-11-18", 1087),
+                ("2026-11-19", 1088), ("2026-11-20", 1088),
+            ]
+            for ov_date, ov_tot in inst_overrides:
+                cur.execute(
+                    """
+                    INSERT INTO cctv_camera_daily_overrides (period_id, override_date, location_name, total_cameras)
+                    VALUES (%s, %s, 'Institutions Camera', %s)
+                    ON CONFLICT (period_id, override_date, location_name)
+                    DO UPDATE SET total_cameras = EXCLUDED.total_cameras;
+                    """,
+                    (nov_pid, ov_date, ov_tot),
+                )
+        conn.commit()
+        print("  [OK] Nov 2026 CCTV Camera Status Seeded & Verified")
     except Exception:
         try:
             conn.rollback()

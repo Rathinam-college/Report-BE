@@ -8624,6 +8624,15 @@ def _ensure_cctv_camera_tables(cur):
             label VARCHAR(120) NOT NULL DEFAULT 'HOLIDAY',
             UNIQUE (period_id, holiday_date)
         );
+
+        CREATE TABLE IF NOT EXISTS cctv_camera_daily_overrides (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            override_date DATE NOT NULL,
+            location_name VARCHAR(120) NOT NULL,
+            total_cameras INT NOT NULL DEFAULT 0,
+            UNIQUE (period_id, override_date, location_name)
+        );
         """
     )
 
@@ -8670,10 +8679,14 @@ def _seed_cctv_camera_locations(cur, target_period_id: int):
         )
 
 
-def _build_cctv_daily_matrix(start_date, end_date, locations, incidents, holidays):
+def _build_cctv_daily_matrix(start_date, end_date, locations, incidents, holidays, overrides=None):
     from datetime import timedelta
 
     holiday_map = {str(h["holiday_date"]): h["label"] for h in holidays}
+    override_map = {
+        (str(ov["override_date"]), str(ov["location_name"] or "").strip().lower()): int(ov["total_cameras"] or 0)
+        for ov in (overrides or [])
+    }
     daily_rows = []
     if not start_date or not end_date:
         return daily_rows
@@ -8712,7 +8725,13 @@ def _build_cctv_daily_matrix(start_date, end_date, locations, incidents, holiday
                     })
 
             for loc in locations:
-                t_cam = int(loc["total_cameras"] or 0)
+                t_cam = int(
+                    override_map.get(
+                        (d_str, loc["location_name"].strip().lower()),
+                        loc["total_cameras"],
+                    )
+                    or 0
+                )
                 inc_off = sum(
                     int(inc["offline_count"] or 0)
                     for inc in day_incidents
@@ -8816,7 +8835,16 @@ def _fetch_cctv_camera_payload(cur, target_pid: int):
         for r in cur.fetchall()
     ]
 
-    daily_matrix = _build_cctv_daily_matrix(p_row[3], p_row[4], locations, incidents_calc, holidays)
+    cur.execute(
+        "SELECT override_date, location_name, total_cameras FROM cctv_camera_daily_overrides WHERE period_id = %s;",
+        (target_pid,),
+    )
+    overrides = [
+        {"override_date": r[0].isoformat(), "location_name": r[1], "total_cameras": int(r[2] or 0)}
+        for r in cur.fetchall()
+    ]
+
+    daily_matrix = _build_cctv_daily_matrix(p_row[3], p_row[4], locations, incidents_calc, holidays, overrides)
     return {
         "period": {
             "id": p_row[0],

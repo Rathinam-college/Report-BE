@@ -952,8 +952,12 @@ MIGRATION_STEPS = [
             override_date DATE NOT NULL,
             location_name VARCHAR(120) NOT NULL,
             total_cameras INT NOT NULL DEFAULT 0,
+            offline_cameras INT NULL DEFAULT NULL,
+            remark TEXT NOT NULL DEFAULT '',
             UNIQUE (period_id, override_date, location_name)
         );
+        ALTER TABLE cctv_camera_daily_overrides ADD COLUMN IF NOT EXISTS offline_cameras INT NULL DEFAULT NULL;
+        ALTER TABLE cctv_camera_daily_overrides ADD COLUMN IF NOT EXISTS remark TEXT NOT NULL DEFAULT '';
         """
     ),
     (

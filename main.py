@@ -9051,8 +9051,12 @@ def _ensure_cctv_camera_tables(cur):
             override_date DATE NOT NULL,
             location_name VARCHAR(120) NOT NULL,
             total_cameras INT NOT NULL DEFAULT 0,
+            offline_cameras INT NULL DEFAULT NULL,
+            remark TEXT NOT NULL DEFAULT '',
             UNIQUE (period_id, override_date, location_name)
         );
+        ALTER TABLE cctv_camera_daily_overrides ADD COLUMN IF NOT EXISTS offline_cameras INT NULL DEFAULT NULL;
+        ALTER TABLE cctv_camera_daily_overrides ADD COLUMN IF NOT EXISTS remark TEXT NOT NULL DEFAULT '';
         """
     )
 
@@ -9104,7 +9108,7 @@ def _build_cctv_daily_matrix(start_date, end_date, locations, incidents, holiday
 
     holiday_map = {str(h["holiday_date"]): h["label"] for h in holidays}
     override_map = {
-        (str(ov["override_date"]), str(ov["location_name"] or "").strip().lower()): int(ov["total_cameras"] or 0)
+        (str(ov["override_date"]), str(ov["location_name"] or "").strip().lower()): ov
         for ov in (overrides or [])
     }
     daily_rows = []
@@ -9115,7 +9119,11 @@ def _build_cctv_daily_matrix(start_date, end_date, locations, incidents, holiday
     while curr <= end_date:
         d_str = curr.isoformat()
         is_sunday = curr.weekday() == 6
-        holiday_label = holiday_map.get(d_str) or ("SUNDAY" if is_sunday else None)
+        raw_hol = holiday_map.get(d_str)
+        if raw_hol and str(raw_hol).strip().upper() == "WORKING":
+            holiday_label = None
+        else:
+            holiday_label = raw_hol or ("SUNDAY" if is_sunday else None)
 
         if holiday_label:
             daily_rows.append({
@@ -9125,10 +9133,14 @@ def _build_cctv_daily_matrix(start_date, end_date, locations, incidents, holiday
                 "locations": [],
                 "total_status": None,
                 "incidents": [],
+                "daily_remarks": [],
+                "has_daily_override": False,
             })
         else:
             day_locs = []
             day_incidents = []
+            day_override_remarks = []
+            has_daily_override = False
             tot_all = 0
             on_all = 0
             off_all = 0
@@ -9145,20 +9157,28 @@ def _build_cctv_daily_matrix(start_date, end_date, locations, incidents, holiday
                     })
 
             for loc in locations:
+                loc_key = loc["location_name"].strip().lower()
+                ov = override_map.get((d_str, loc_key))
+                if ov is not None:
+                    has_daily_override = True
                 t_cam = int(
-                    override_map.get(
-                        (d_str, loc["location_name"].strip().lower()),
-                        loc["total_cameras"],
-                    )
-                    or 0
+                    ov["total_cameras"]
+                    if (ov is not None and ov.get("total_cameras") is not None)
+                    else (loc["total_cameras"] or 0)
                 )
                 inc_off = sum(
                     int(inc["offline_count"] or 0)
                     for inc in day_incidents
-                    if inc["location_name"].strip().lower() == loc["location_name"].strip().lower()
+                    if inc["location_name"].strip().lower() == loc_key
                 )
-                off_cnt = min(t_cam, int(loc["base_offline"] or 0) + inc_off)
+                if ov is not None and ov.get("offline_cameras") is not None:
+                    off_cnt = min(t_cam, max(0, int(ov["offline_cameras"])))
+                else:
+                    off_cnt = min(t_cam, int(loc["base_offline"] or 0) + inc_off)
                 on_cnt = max(0, t_cam - off_cnt)
+                rem_txt = str((ov or {}).get("remark") or "").strip()
+                if rem_txt:
+                    day_override_remarks.append(f"{loc['location_name']}: {rem_txt}")
                 tot_all += t_cam
                 on_all += on_cnt
                 off_all += off_cnt
@@ -9167,6 +9187,8 @@ def _build_cctv_daily_matrix(start_date, end_date, locations, incidents, holiday
                     "total": t_cam,
                     "online": on_cnt,
                     "offline": off_cnt,
+                    "remark": rem_txt,
+                    "is_override": bool(ov is not None and ov.get("offline_cameras") is not None),
                 })
 
             daily_rows.append({
@@ -9176,6 +9198,8 @@ def _build_cctv_daily_matrix(start_date, end_date, locations, incidents, holiday
                 "locations": day_locs,
                 "total_status": {"total": tot_all, "online": on_all, "offline": off_all},
                 "incidents": day_incidents,
+                "daily_remarks": day_override_remarks,
+                "has_daily_override": has_daily_override,
             })
         curr += timedelta(days=1)
     return daily_rows
@@ -9256,11 +9280,17 @@ def _fetch_cctv_camera_payload(cur, target_pid: int):
     ]
 
     cur.execute(
-        "SELECT override_date, location_name, total_cameras FROM cctv_camera_daily_overrides WHERE period_id = %s;",
+        "SELECT override_date, location_name, total_cameras, offline_cameras, remark FROM cctv_camera_daily_overrides WHERE period_id = %s ORDER BY override_date ASC, id ASC;",
         (target_pid,),
     )
     overrides = [
-        {"override_date": r[0].isoformat(), "location_name": r[1], "total_cameras": int(r[2] or 0)}
+        {
+            "override_date": r[0].isoformat(),
+            "location_name": r[1],
+            "total_cameras": int(r[2] or 0) if r[2] is not None else None,
+            "offline_cameras": int(r[3]) if r[3] is not None else None,
+            "remark": r[4] or "",
+        }
         for r in cur.fetchall()
     ]
 
@@ -9277,6 +9307,7 @@ def _fetch_cctv_camera_payload(cur, target_pid: int):
         "locations": locations,
         "incidents": incidents,
         "holidays": holidays,
+        "daily_overrides": overrides,
         "daily_matrix": daily_matrix,
     }
 
@@ -9302,11 +9333,37 @@ class CctvCameraHolidayIn(BaseModel):
     label: str = "HOLIDAY"
 
 
+class CctvCameraDailyOverrideIn(BaseModel):
+    override_date: str
+    location_name: str
+    total_cameras: int = 0
+    offline_cameras: Optional[int] = None
+    remark: str = ""
+
+
+class CctvCameraDayEntryItemIn(BaseModel):
+    location_name: str
+    total_cameras: int = 0
+    offline_cameras: int = 0
+    remark: str = ""
+
+
+class CctvCameraDayEntrySaveRequest(BaseModel):
+    period_id: int
+    entry_date: str
+    is_holiday: bool = False
+    holiday_label: str = "HOLIDAY"
+    clear_day_override: bool = False
+    entries: List[CctvCameraDayEntryItemIn] = []
+    updated_by: Optional[str] = ""
+
+
 class CctvCameraStatusSaveRequest(BaseModel):
     period_id: int
     locations: List[CctvCameraLocationIn]
     incidents: List[CctvCameraIncidentIn] = []
     holidays: List[CctvCameraHolidayIn] = []
+    daily_overrides: Optional[List[CctvCameraDailyOverrideIn]] = None
     updated_by: Optional[str] = ""
 
 
@@ -9446,9 +9503,118 @@ def save_cctv_camera_status(req: CctvCameraStatusSaveRequest):
                         (req.period_id, hd_d, (hol.label or "HOLIDAY").strip().upper()),
                     )
 
+                if req.daily_overrides is not None:
+                    cur.execute("DELETE FROM cctv_camera_daily_overrides WHERE period_id = %s;", (req.period_id,))
+                    for ov in req.daily_overrides:
+                        ov_d_str = (ov.override_date or "").strip()
+                        loc_name = (ov.location_name or "").strip()
+                        if not ov_d_str or not loc_name:
+                            continue
+                        ov_d = dt_date.fromisoformat(ov_d_str[:10])
+                        cur.execute(
+                            """
+                            INSERT INTO cctv_camera_daily_overrides (period_id, override_date, location_name, total_cameras, offline_cameras, remark)
+                            VALUES (%s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (period_id, override_date, location_name)
+                            DO UPDATE SET total_cameras = EXCLUDED.total_cameras,
+                                          offline_cameras = EXCLUDED.offline_cameras,
+                                          remark = EXCLUDED.remark;
+                            """,
+                            (
+                                req.period_id,
+                                ov_d,
+                                loc_name,
+                                max(0, int(ov.total_cameras or 0)),
+                                int(ov.offline_cameras) if ov.offline_cameras is not None else None,
+                                (ov.remark or "").strip(),
+                            ),
+                        )
+
                 conn.commit()
                 payload = _fetch_cctv_camera_payload(cur, req.period_id)
                 return {"status": "ok", "message": "CCTV Camera Status & Offline Tracker saved", **payload}
+        finally:
+            db.release_db_connection(conn)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/cctv/camera-status/daily-entry/save")
+def save_cctv_camera_daily_entry(req: CctvCameraDayEntrySaveRequest):
+    from datetime import date as dt_date
+
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_cctv_camera_tables(cur)
+                cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s;", (req.period_id,))
+                pr = cur.fetchone()
+                if not pr:
+                    raise HTTPException(status_code=404, detail="Billing period not found")
+                if pr[0]:
+                    raise HTTPException(status_code=403, detail="This billing period is locked.")
+
+                target_date = dt_date.fromisoformat(req.entry_date.strip()[:10])
+                is_sunday = target_date.weekday() == 6
+
+                cur.execute(
+                    "DELETE FROM cctv_camera_holidays WHERE period_id = %s AND holiday_date = %s;",
+                    (req.period_id, target_date),
+                )
+                if req.is_holiday:
+                    hol_label = (req.holiday_label or ("SUNDAY" if is_sunday else "HOLIDAY")).strip().upper()
+                    cur.execute(
+                        """
+                        INSERT INTO cctv_camera_holidays (period_id, holiday_date, label)
+                        VALUES (%s, %s, %s)
+                        ON CONFLICT (period_id, holiday_date) DO UPDATE SET label = EXCLUDED.label;
+                        """,
+                        (req.period_id, target_date, hol_label),
+                    )
+                elif is_sunday:
+                    cur.execute(
+                        """
+                        INSERT INTO cctv_camera_holidays (period_id, holiday_date, label)
+                        VALUES (%s, %s, 'WORKING')
+                        ON CONFLICT (period_id, holiday_date) DO UPDATE SET label = 'WORKING';
+                        """,
+                        (req.period_id, target_date),
+                    )
+
+                cur.execute(
+                    "DELETE FROM cctv_camera_daily_overrides WHERE period_id = %s AND override_date = %s;",
+                    (req.period_id, target_date),
+                )
+
+                if not req.is_holiday and not req.clear_day_override:
+                    for item in req.entries:
+                        loc_name = (item.location_name or "").strip()
+                        if not loc_name:
+                            continue
+                        tot = max(0, int(item.total_cameras or 0))
+                        off = min(tot, max(0, int(item.offline_cameras or 0)))
+                        cur.execute(
+                            """
+                            INSERT INTO cctv_camera_daily_overrides (period_id, override_date, location_name, total_cameras, offline_cameras, remark)
+                            VALUES (%s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (period_id, override_date, location_name)
+                            DO UPDATE SET total_cameras = EXCLUDED.total_cameras,
+                                          offline_cameras = EXCLUDED.offline_cameras,
+                                          remark = EXCLUDED.remark;
+                            """,
+                            (req.period_id, target_date, loc_name, tot, off, (item.remark or "").strip()),
+                        )
+
+                conn.commit()
+                payload = _fetch_cctv_camera_payload(cur, req.period_id)
+                return {
+                    "status": "ok",
+                    "message": f"Saved day-by-day camera status for {target_date.isoformat()}",
+                    **payload,
+                }
         finally:
             db.release_db_connection(conn)
     except HTTPException:

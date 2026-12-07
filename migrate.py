@@ -801,6 +801,7 @@ MIGRATION_STEPS = [
             id SERIAL PRIMARY KEY,
             period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
             page_no INT NOT NULL DEFAULT 1,
+            team VARCHAR(10) NOT NULL DEFAULT 'A',
             summary_name VARCHAR(80) NOT NULL DEFAULT 'Summary 1',
             row_order INT NOT NULL DEFAULT 1,
             s_no VARCHAR(20) NOT NULL DEFAULT '',
@@ -812,8 +813,58 @@ MIGRATION_STEPS = [
             updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
             created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
+        ALTER TABLE purchase_summary_entries ADD COLUMN IF NOT EXISTS team VARCHAR(10) NOT NULL DEFAULT 'A';
         CREATE INDEX IF NOT EXISTS idx_purchase_summary_period ON purchase_summary_entries(period_id, page_no, row_order);
+        CREATE INDEX IF NOT EXISTS idx_purchase_summary_period_team ON purchase_summary_entries(period_id, page_no, team, row_order);
         CREATE TABLE IF NOT EXISTS purchase_summary2_entries (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            team VARCHAR(10) NOT NULL DEFAULT 'A',
+            row_order INT NOT NULL DEFAULT 1,
+            sl VARCHAR(20) NOT NULL DEFAULT '',
+            department VARCHAR(150) NOT NULL DEFAULT '',
+            po_count NUMERIC(12, 2) NOT NULL DEFAULT 0,
+            po_value_lakh NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+            updated_by VARCHAR(100) DEFAULT '',
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        ALTER TABLE purchase_summary2_entries ADD COLUMN IF NOT EXISTS team VARCHAR(10) NOT NULL DEFAULT 'A';
+        CREATE INDEX IF NOT EXISTS idx_purchase_summary2_period ON purchase_summary2_entries(period_id, row_order);
+        CREATE INDEX IF NOT EXISTS idx_purchase_summary2_period_team ON purchase_summary2_entries(period_id, team, row_order);
+        CREATE TABLE IF NOT EXISTS purchase_summary1_team_a (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            page_no INT NOT NULL DEFAULT 1,
+            summary_name VARCHAR(80) NOT NULL DEFAULT 'Summary 1',
+            row_order INT NOT NULL DEFAULT 1,
+            s_no VARCHAR(20) NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            qty_value VARCHAR(80) NOT NULL DEFAULT '',
+            uom VARCHAR(40) NOT NULL DEFAULT '',
+            remarks TEXT NOT NULL DEFAULT '',
+            updated_by VARCHAR(100) DEFAULT '',
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_ps1_team_a_period ON purchase_summary1_team_a(period_id, page_no, row_order);
+        CREATE TABLE IF NOT EXISTS purchase_summary1_team_b (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            page_no INT NOT NULL DEFAULT 1,
+            summary_name VARCHAR(80) NOT NULL DEFAULT 'Summary 1',
+            row_order INT NOT NULL DEFAULT 1,
+            s_no VARCHAR(20) NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            qty_value VARCHAR(80) NOT NULL DEFAULT '',
+            uom VARCHAR(40) NOT NULL DEFAULT '',
+            remarks TEXT NOT NULL DEFAULT '',
+            updated_by VARCHAR(100) DEFAULT '',
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_ps1_team_b_period ON purchase_summary1_team_b(period_id, page_no, row_order);
+        CREATE TABLE IF NOT EXISTS purchase_summary2_team_a (
             id SERIAL PRIMARY KEY,
             period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
             row_order INT NOT NULL DEFAULT 1,
@@ -825,7 +876,36 @@ MIGRATION_STEPS = [
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
-        CREATE INDEX IF NOT EXISTS idx_purchase_summary2_period ON purchase_summary2_entries(period_id, row_order);
+        CREATE INDEX IF NOT EXISTS idx_ps2_team_a_period ON purchase_summary2_team_a(period_id, row_order);
+        CREATE TABLE IF NOT EXISTS purchase_summary2_team_b (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            row_order INT NOT NULL DEFAULT 1,
+            sl VARCHAR(20) NOT NULL DEFAULT '',
+            department VARCHAR(150) NOT NULL DEFAULT '',
+            po_count NUMERIC(12, 2) NOT NULL DEFAULT 0,
+            po_value_lakh NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+            updated_by VARCHAR(100) DEFAULT '',
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_ps2_team_b_period ON purchase_summary2_team_b(period_id, row_order);
+        INSERT INTO purchase_summary1_team_a (period_id, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by, updated_at, created_at)
+        SELECT period_id, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by, updated_at, created_at
+        FROM purchase_summary_entries WHERE COALESCE(team, 'A') = 'A'
+          AND NOT EXISTS (SELECT 1 FROM purchase_summary1_team_a LIMIT 1);
+        INSERT INTO purchase_summary1_team_b (period_id, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by, updated_at, created_at)
+        SELECT period_id, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by, updated_at, created_at
+        FROM purchase_summary_entries WHERE team = 'B'
+          AND NOT EXISTS (SELECT 1 FROM purchase_summary1_team_b LIMIT 1);
+        INSERT INTO purchase_summary2_team_a (period_id, row_order, sl, department, po_count, po_value_lakh, updated_by, updated_at, created_at)
+        SELECT period_id, row_order, sl, department, po_count, po_value_lakh, updated_by, updated_at, created_at
+        FROM purchase_summary2_entries WHERE COALESCE(team, 'A') = 'A'
+          AND NOT EXISTS (SELECT 1 FROM purchase_summary2_team_a LIMIT 1);
+        INSERT INTO purchase_summary2_team_b (period_id, row_order, sl, department, po_count, po_value_lakh, updated_by, updated_at, created_at)
+        SELECT period_id, row_order, sl, department, po_count, po_value_lakh, updated_by, updated_at, created_at
+        FROM purchase_summary2_entries WHERE team = 'B'
+          AND NOT EXISTS (SELECT 1 FROM purchase_summary2_team_b LIMIT 1);
         """
     ),
     (

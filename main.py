@@ -8001,6 +8001,7 @@ def _ensure_purchase_tables(cur):
             id SERIAL PRIMARY KEY,
             period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
             page_no INT NOT NULL DEFAULT 1,
+            team VARCHAR(10) NOT NULL DEFAULT 'A',
             summary_name VARCHAR(80) NOT NULL DEFAULT 'Summary 1',
             row_order INT NOT NULL DEFAULT 1,
             s_no VARCHAR(20) NOT NULL DEFAULT '',
@@ -8012,10 +8013,61 @@ def _ensure_purchase_tables(cur):
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
+        ALTER TABLE purchase_summary_entries ADD COLUMN IF NOT EXISTS team VARCHAR(10) NOT NULL DEFAULT 'A';
         CREATE INDEX IF NOT EXISTS idx_purchase_summary_period
             ON purchase_summary_entries(period_id, page_no, row_order);
+        CREATE INDEX IF NOT EXISTS idx_purchase_summary_period_team
+            ON purchase_summary_entries(period_id, page_no, team, row_order);
+        CREATE TABLE IF NOT EXISTS purchase_summary1_team_a (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            page_no INT NOT NULL DEFAULT 1,
+            summary_name VARCHAR(80) NOT NULL DEFAULT 'Summary 1',
+            row_order INT NOT NULL DEFAULT 1,
+            s_no VARCHAR(20) NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            qty_value VARCHAR(80) NOT NULL DEFAULT '',
+            uom VARCHAR(40) NOT NULL DEFAULT '',
+            remarks TEXT NOT NULL DEFAULT '',
+            updated_by VARCHAR(100) DEFAULT '',
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_ps1_team_a_period ON purchase_summary1_team_a(period_id, page_no, row_order);
+        CREATE TABLE IF NOT EXISTS purchase_summary1_team_b (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            page_no INT NOT NULL DEFAULT 1,
+            summary_name VARCHAR(80) NOT NULL DEFAULT 'Summary 1',
+            row_order INT NOT NULL DEFAULT 1,
+            s_no VARCHAR(20) NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            qty_value VARCHAR(80) NOT NULL DEFAULT '',
+            uom VARCHAR(40) NOT NULL DEFAULT '',
+            remarks TEXT NOT NULL DEFAULT '',
+            updated_by VARCHAR(100) DEFAULT '',
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_ps1_team_b_period ON purchase_summary1_team_b(period_id, page_no, row_order);
+        INSERT INTO purchase_summary1_team_a (period_id, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by, updated_at, created_at)
+        SELECT period_id, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by, updated_at, created_at
+        FROM purchase_summary_entries WHERE COALESCE(team, 'A') = 'A'
+          AND NOT EXISTS (SELECT 1 FROM purchase_summary1_team_a LIMIT 1);
+        INSERT INTO purchase_summary1_team_b (period_id, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by, updated_at, created_at)
+        SELECT period_id, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by, updated_at, created_at
+        FROM purchase_summary_entries WHERE team = 'B'
+          AND NOT EXISTS (SELECT 1 FROM purchase_summary1_team_b LIMIT 1);
         """
     )
+
+
+def _get_purchase_summary1_team_table(team: str) -> str:
+    return "purchase_summary1_team_b" if _normalize_purchase_team(team, allow_all=False) == "B" else "purchase_summary1_team_a"
+
+
+def _get_purchase_summary2_team_table(team: str) -> str:
+    return "purchase_summary2_team_b" if _normalize_purchase_team(team, allow_all=False) == "B" else "purchase_summary2_team_a"
 
 
 def _get_prev_purchase_period(cur, period_id: int):
@@ -8049,17 +8101,86 @@ def _get_prev_purchase_period(cur, period_id: int):
     }
 
 
-def _fetch_purchase_summary_rows(cur, period_id: int, page_no: int = 1):
+def _normalize_purchase_team(team: Optional[str], allow_all: bool = True) -> str:
+    t = str(team or "all").strip().upper()
+    if t in ("A", "TEAM A", "TEAM_A"):
+        return "A"
+    if t in ("B", "TEAM B", "TEAM_B"):
+        return "B"
+    return "all" if allow_all else "A"
+
+
+def _merge_purchase_summary1_teams(rows_a: List[Dict[str, Any]], rows_b: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    if not rows_b:
+        return rows_a
+    if not rows_a:
+        return rows_b
+
+    merged = []
+    used_b = set()
+
+    def _parse_num(raw):
+        s = str(raw or "").strip().replace(",", "")
+        if not s:
+            return None
+        try:
+            return float(s)
+        except ValueError:
+            return None
+
+    for idx, ra in enumerate(rows_a):
+        desc_a = str(ra.get("description") or "").strip().lower()
+        match_idx = None
+        if desc_a:
+            for j, rb in enumerate(rows_b):
+                if j not in used_b and str(rb.get("description") or "").strip().lower() == desc_a:
+                    match_idx = j
+                    break
+        if match_idx is None and idx < len(rows_b) and idx not in used_b:
+            match_idx = idx
+
+        item = dict(ra)
+        if match_idx is not None:
+            used_b.add(match_idx)
+            rb = rows_b[match_idx]
+            va = _parse_num(ra.get("qty_value"))
+            vb = _parse_num(rb.get("qty_value"))
+            if va is not None or vb is not None:
+                tot = (va or 0.0) + (vb or 0.0)
+                item["qty_value"] = str(int(tot)) if tot.is_integer() else str(round(tot, 2))
+            else:
+                item["qty_value"] = ra.get("qty_value") or rb.get("qty_value") or ""
+            rems = [str(x).strip() for x in (ra.get("remarks"), rb.get("remarks")) if str(x or "").strip()]
+            item["remarks"] = " | ".join(dict.fromkeys(rems))
+        item["team"] = "all"
+        merged.append(item)
+
+    for j, rb in enumerate(rows_b):
+        if j not in used_b:
+            extra = dict(rb)
+            extra["team"] = "all"
+            merged.append(extra)
+    return merged
+
+
+def _fetch_purchase_summary_rows(cur, period_id: int, page_no: int = 1, team: str = "all"):
+    norm_team = _normalize_purchase_team(team, allow_all=True)
+    if norm_team == "all":
+        rows_a = _fetch_purchase_summary_rows(cur, period_id, page_no, team="A")
+        rows_b = _fetch_purchase_summary_rows(cur, period_id, page_no, team="B")
+        return _merge_purchase_summary1_teams(rows_a, rows_b)
+
+    tbl = _get_purchase_summary1_team_table(norm_team)
     cur.execute(
-        """
-        SELECT id, period_id, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by, updated_at
-        FROM purchase_summary_entries
+        f"""
+        SELECT id, period_id, page_no, %s AS team, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by, updated_at
+        FROM {tbl}
         WHERE period_id = %s AND page_no = %s
         ORDER BY row_order ASC, id ASC;
         """,
-        (period_id, page_no),
+        (norm_team, period_id, page_no),
     )
-    cols = ["id", "period_id", "page_no", "summary_name", "row_order", "s_no", "description", "qty_value", "uom", "remarks", "updated_by", "updated_at"]
+    cols = ["id", "period_id", "page_no", "team", "summary_name", "row_order", "s_no", "description", "qty_value", "uom", "remarks", "updated_by", "updated_at"]
     out = []
     for r in cur.fetchall():
         item = dict(zip(cols, r))
@@ -8069,13 +8190,63 @@ def _fetch_purchase_summary_rows(cur, period_id: int, page_no: int = 1):
     return out
 
 
-def _seed_purchase_period_from_last_month(cur, target_period_id: int, source_period_id: Optional[int] = None, page_no: int = 1):
-    _ensure_purchase_tables(cur)
+def _sync_purchase_summary1_legacy(cur, period_id: int, page_no: int, team: str):
+    norm_team = _normalize_purchase_team(team, allow_all=False)
+    tbl = _get_purchase_summary1_team_table(norm_team)
     cur.execute(
-        "SELECT COUNT(*) FROM purchase_summary_entries WHERE period_id = %s AND page_no = %s;",
+        "DELETE FROM purchase_summary_entries WHERE period_id = %s AND page_no = %s AND COALESCE(team, 'A') = %s;",
+        (period_id, page_no, norm_team),
+    )
+    cur.execute(
+        f"""
+        INSERT INTO purchase_summary_entries (
+            period_id, page_no, team, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by, updated_at, created_at
+        )
+        SELECT period_id, page_no, %s, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by, updated_at, created_at
+        FROM {tbl}
+        WHERE period_id = %s AND page_no = %s
+        ORDER BY row_order ASC, id ASC;
+        """,
+        (norm_team, period_id, page_no),
+    )
+
+
+def _seed_purchase_period_from_last_month(cur, target_period_id: int, source_period_id: Optional[int] = None, page_no: int = 1, team: str = "A"):
+    _ensure_purchase_tables(cur)
+    norm_team = _normalize_purchase_team(team, allow_all=False)
+    tbl = _get_purchase_summary1_team_table(norm_team)
+    cur.execute(
+        f"SELECT COUNT(*) FROM {tbl} WHERE period_id = %s AND page_no = %s;",
         (target_period_id, page_no),
     )
     if cur.fetchone()[0] > 0:
+        return
+
+    if norm_team == "B" and source_period_id is None:
+        cur.execute(
+            """
+            INSERT INTO purchase_summary1_team_b (
+                period_id, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by
+            )
+            SELECT %s, page_no, summary_name, row_order, s_no, description, '', uom, '', 'team_b_template'
+            FROM purchase_summary1_team_a
+            WHERE period_id = %s AND page_no = %s
+            ORDER BY row_order ASC, id ASC;
+            """,
+            (target_period_id, target_period_id, page_no),
+        )
+        if cur.rowcount == 0:
+            for r_ord, s_no, desc, _qty_val, uom, _rem in PURCHASE_SUMMARY1_DEFAULTS:
+                cur.execute(
+                    """
+                    INSERT INTO purchase_summary1_team_b (
+                        period_id, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by
+                    )
+                    VALUES (%s, %s, 'Summary 1', %s, %s, %s, '', %s, '', 'system_seed');
+                    """,
+                    (target_period_id, page_no, r_ord, s_no, desc, uom),
+                )
+        _sync_purchase_summary1_legacy(cur, target_period_id, page_no, "B")
         return
 
     src_id = source_period_id
@@ -8085,9 +8256,9 @@ def _seed_purchase_period_from_last_month(cur, target_period_id: int, source_per
             src_id = prev["id"]
     if not src_id:
         cur.execute(
-            """
+            f"""
             SELECT pse.period_id
-            FROM purchase_summary_entries pse
+            FROM {tbl} pse
             JOIN billing_periods bp ON bp.id = pse.period_id
             WHERE pse.page_no = %s AND pse.period_id <> %s
             ORDER BY bp.start_date DESC, pse.period_id DESC
@@ -8101,30 +8272,32 @@ def _seed_purchase_period_from_last_month(cur, target_period_id: int, source_per
 
     if src_id:
         cur.execute(
-            """
-            INSERT INTO purchase_summary_entries (
+            f"""
+            INSERT INTO {tbl} (
                 period_id, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by
             )
             SELECT %s, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, 'copied_last_month'
-            FROM purchase_summary_entries
+            FROM {tbl}
             WHERE period_id = %s AND page_no = %s
             ORDER BY row_order ASC, id ASC;
             """,
             (target_period_id, src_id, page_no),
         )
         if cur.rowcount > 0:
+            _sync_purchase_summary1_legacy(cur, target_period_id, page_no, norm_team)
             return
 
     for r_ord, s_no, desc, qty_val, uom, rem in PURCHASE_SUMMARY1_DEFAULTS:
         cur.execute(
-            """
-            INSERT INTO purchase_summary_entries (
+            f"""
+            INSERT INTO {tbl} (
                 period_id, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by
             )
             VALUES (%s, %s, 'Summary 1', %s, %s, %s, %s, %s, %s, 'system_seed');
             """,
-            (target_period_id, page_no, r_ord, s_no, desc, qty_val, uom, rem),
+            (target_period_id, page_no, r_ord, s_no, desc, qty_val if norm_team == "A" else "", uom, rem if norm_team == "A" else ""),
         )
+    _sync_purchase_summary1_legacy(cur, target_period_id, page_no, norm_team)
 
 
 class PurchaseSummaryRowIn(BaseModel):
@@ -8138,6 +8311,7 @@ class PurchaseSummaryRowIn(BaseModel):
 class PurchaseSummarySaveRequest(BaseModel):
     period_id: int
     page_no: int = 1
+    team: str = "A"
     summary_name: str = "Summary 1"
     rows: List[PurchaseSummaryRowIn]
     updated_by: Optional[str] = ""
@@ -8146,15 +8320,17 @@ class PurchaseSummarySaveRequest(BaseModel):
 class PurchaseCopyLastMonthRequest(BaseModel):
     period_id: int
     page_no: int = 1
+    team: str = "A"
 
 
 @app.get("/api/purchase/summary1")
-def get_purchase_summary1(period_id: Optional[int] = None, page_no: int = 1):
+def get_purchase_summary1(period_id: Optional[int] = None, page_no: int = 1, team: str = "all"):
     try:
         conn = db.get_db_connection()
         try:
             with conn.cursor() as cur:
                 _ensure_purchase_tables(cur)
+                norm_team = _normalize_purchase_team(team, allow_all=True)
                 cur.execute(
                     """
                     SELECT id, period_code, period_label, start_date, end_date, is_closed
@@ -8181,22 +8357,24 @@ def get_purchase_summary1(period_id: Optional[int] = None, page_no: int = 1):
                 previous_period = None
                 previous_rows = []
                 if target_pid is not None:
-                    _seed_purchase_period_from_last_month(cur, target_pid, page_no=page_no)
+                    seed_team = "A" if norm_team == "all" else norm_team
+                    _seed_purchase_period_from_last_month(cur, target_pid, page_no=page_no, team=seed_team)
                     conn.commit()
-                    rows = _fetch_purchase_summary_rows(cur, target_pid, page_no)
+                    rows = _fetch_purchase_summary_rows(cur, target_pid, page_no, team=norm_team)
                     previous_period = _get_prev_purchase_period(cur, target_pid)
                     if previous_period:
-                        previous_rows = _fetch_purchase_summary_rows(cur, previous_period["id"], page_no)
+                        previous_rows = _fetch_purchase_summary_rows(cur, previous_period["id"], page_no, team=norm_team)
 
                 all_rows = {}
                 if period_id is None and periods:
                     for p in periods:
-                        all_rows[str(p["id"])] = _fetch_purchase_summary_rows(cur, p["id"], page_no)
+                        all_rows[str(p["id"])] = _fetch_purchase_summary_rows(cur, p["id"], page_no, team=norm_team)
 
                 return {
                     "status": "ok",
                     "period_id": target_pid,
                     "page_no": page_no,
+                    "team": norm_team,
                     "summary_name": "Summary 1",
                     "periods": periods,
                     "rows": rows,
@@ -8217,6 +8395,7 @@ def save_purchase_summary1(req: PurchaseSummarySaveRequest):
         try:
             with conn.cursor() as cur:
                 _ensure_purchase_tables(cur)
+                norm_team = _normalize_purchase_team(req.team, allow_all=False)
                 cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s;", (req.period_id,))
                 pr = cur.fetchone()
                 if not pr:
@@ -8224,14 +8403,15 @@ def save_purchase_summary1(req: PurchaseSummarySaveRequest):
                 if pr[0]:
                     raise HTTPException(status_code=403, detail="This billing period is locked.")
 
+                tbl = _get_purchase_summary1_team_table(norm_team)
                 cur.execute(
-                    "DELETE FROM purchase_summary_entries WHERE period_id = %s AND page_no = %s;",
+                    f"DELETE FROM {tbl} WHERE period_id = %s AND page_no = %s;",
                     (req.period_id, req.page_no),
                 )
                 for idx, row in enumerate(req.rows, start=1):
                     cur.execute(
-                        """
-                        INSERT INTO purchase_summary_entries (
+                        f"""
+                        INSERT INTO {tbl} (
                             period_id, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by, updated_at
                         )
                         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP);
@@ -8249,9 +8429,10 @@ def save_purchase_summary1(req: PurchaseSummarySaveRequest):
                             (req.updated_by or "").strip(),
                         ),
                     )
+                _sync_purchase_summary1_legacy(cur, req.period_id, req.page_no, norm_team)
                 conn.commit()
-                saved = _fetch_purchase_summary_rows(cur, req.period_id, req.page_no)
-                return {"status": "ok", "message": "Purchase Summary 1 saved", "rows": saved}
+                saved = _fetch_purchase_summary_rows(cur, req.period_id, req.page_no, team=norm_team)
+                return {"status": "ok", "message": f"Purchase Summary 1 saved to {tbl}", "table": tbl, "rows": saved}
         finally:
             db.release_db_connection(conn)
     except HTTPException:
@@ -8267,6 +8448,7 @@ def copy_purchase_last_month(req: PurchaseCopyLastMonthRequest):
         try:
             with conn.cursor() as cur:
                 _ensure_purchase_tables(cur)
+                norm_team = _normalize_purchase_team(req.team, allow_all=False)
                 cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s;", (req.period_id,))
                 pr = cur.fetchone()
                 if not pr:
@@ -8278,16 +8460,17 @@ def copy_purchase_last_month(req: PurchaseCopyLastMonthRequest):
                 if not prev:
                     raise HTTPException(status_code=404, detail="No previous month found to copy from")
 
+                tbl = _get_purchase_summary1_team_table(norm_team)
                 cur.execute(
-                    "DELETE FROM purchase_summary_entries WHERE period_id = %s AND page_no = %s;",
+                    f"DELETE FROM {tbl} WHERE period_id = %s AND page_no = %s;",
                     (req.period_id, req.page_no),
                 )
-                _seed_purchase_period_from_last_month(cur, req.period_id, source_period_id=prev["id"], page_no=req.page_no)
+                _seed_purchase_period_from_last_month(cur, req.period_id, source_period_id=prev["id"], page_no=req.page_no, team=norm_team)
                 conn.commit()
-                rows = _fetch_purchase_summary_rows(cur, req.period_id, req.page_no)
+                rows = _fetch_purchase_summary_rows(cur, req.period_id, req.page_no, team=norm_team)
                 return {
                     "status": "ok",
-                    "message": f"Loaded rows from {prev['period_label']}",
+                    "message": f"Loaded Team {norm_team} rows from {prev['period_label']}",
                     "previous_period": prev,
                     "rows": rows,
                 }
@@ -8354,6 +8537,7 @@ def _ensure_purchase_summary2_table(cur):
         CREATE TABLE IF NOT EXISTS purchase_summary2_entries (
             id SERIAL PRIMARY KEY,
             period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            team VARCHAR(10) NOT NULL DEFAULT 'A',
             row_order INT NOT NULL DEFAULT 1,
             sl VARCHAR(20) NOT NULL DEFAULT '',
             department VARCHAR(150) NOT NULL DEFAULT '',
@@ -8363,23 +8547,103 @@ def _ensure_purchase_summary2_table(cur):
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
+        ALTER TABLE purchase_summary2_entries ADD COLUMN IF NOT EXISTS team VARCHAR(10) NOT NULL DEFAULT 'A';
         CREATE INDEX IF NOT EXISTS idx_purchase_summary2_period
             ON purchase_summary2_entries(period_id, row_order);
+        CREATE INDEX IF NOT EXISTS idx_purchase_summary2_period_team
+            ON purchase_summary2_entries(period_id, team, row_order);
+        CREATE TABLE IF NOT EXISTS purchase_summary2_team_a (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            row_order INT NOT NULL DEFAULT 1,
+            sl VARCHAR(20) NOT NULL DEFAULT '',
+            department VARCHAR(150) NOT NULL DEFAULT '',
+            po_count NUMERIC(12, 2) NOT NULL DEFAULT 0,
+            po_value_lakh NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+            updated_by VARCHAR(100) DEFAULT '',
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_ps2_team_a_period ON purchase_summary2_team_a(period_id, row_order);
+        CREATE TABLE IF NOT EXISTS purchase_summary2_team_b (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            row_order INT NOT NULL DEFAULT 1,
+            sl VARCHAR(20) NOT NULL DEFAULT '',
+            department VARCHAR(150) NOT NULL DEFAULT '',
+            po_count NUMERIC(12, 2) NOT NULL DEFAULT 0,
+            po_value_lakh NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+            updated_by VARCHAR(100) DEFAULT '',
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_ps2_team_b_period ON purchase_summary2_team_b(period_id, row_order);
+        INSERT INTO purchase_summary2_team_a (period_id, row_order, sl, department, po_count, po_value_lakh, updated_by, updated_at, created_at)
+        SELECT period_id, row_order, sl, department, po_count, po_value_lakh, updated_by, updated_at, created_at
+        FROM purchase_summary2_entries WHERE COALESCE(team, 'A') = 'A'
+          AND NOT EXISTS (SELECT 1 FROM purchase_summary2_team_a LIMIT 1);
+        INSERT INTO purchase_summary2_team_b (period_id, row_order, sl, department, po_count, po_value_lakh, updated_by, updated_at, created_at)
+        SELECT period_id, row_order, sl, department, po_count, po_value_lakh, updated_by, updated_at, created_at
+        FROM purchase_summary2_entries WHERE team = 'B'
+          AND NOT EXISTS (SELECT 1 FROM purchase_summary2_team_b LIMIT 1);
         """
     )
 
 
-def _fetch_purchase_summary2_rows(cur, period_id: int):
+def _merge_purchase_summary2_teams(rows_a: List[Dict[str, Any]], rows_b: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    if not rows_b:
+        return rows_a
+    if not rows_a:
+        return rows_b
+
+    merged = []
+    used_b = set()
+    for idx, ra in enumerate(rows_a):
+        dept_a = str(ra.get("department") or "").strip().lower()
+        match_idx = None
+        if dept_a:
+            for j, rb in enumerate(rows_b):
+                if j not in used_b and str(rb.get("department") or "").strip().lower() == dept_a:
+                    match_idx = j
+                    break
+        if match_idx is None and idx < len(rows_b) and idx not in used_b:
+            match_idx = idx
+
+        item = dict(ra)
+        if match_idx is not None:
+            used_b.add(match_idx)
+            rb = rows_b[match_idx]
+            item["po_count"] = round(float(ra.get("po_count") or 0) + float(rb.get("po_count") or 0), 2)
+            item["po_value_lakh"] = round(float(ra.get("po_value_lakh") or 0) + float(rb.get("po_value_lakh") or 0), 2)
+        item["team"] = "all"
+        merged.append(item)
+
+    for j, rb in enumerate(rows_b):
+        if j not in used_b:
+            extra = dict(rb)
+            extra["team"] = "all"
+            merged.append(extra)
+    return merged
+
+
+def _fetch_purchase_summary2_rows(cur, period_id: int, team: str = "all"):
+    norm_team = _normalize_purchase_team(team, allow_all=True)
+    if norm_team == "all":
+        rows_a = _fetch_purchase_summary2_rows(cur, period_id, team="A")
+        rows_b = _fetch_purchase_summary2_rows(cur, period_id, team="B")
+        return _merge_purchase_summary2_teams(rows_a, rows_b)
+
+    tbl = _get_purchase_summary2_team_table(norm_team)
     cur.execute(
-        """
-        SELECT id, period_id, row_order, sl, department, po_count, po_value_lakh, updated_by, updated_at
-        FROM purchase_summary2_entries
+        f"""
+        SELECT id, period_id, %s AS team, row_order, sl, department, po_count, po_value_lakh, updated_by, updated_at
+        FROM {tbl}
         WHERE period_id = %s
         ORDER BY row_order ASC, id ASC;
         """,
-        (period_id,),
+        (norm_team, period_id),
     )
-    cols = ["id", "period_id", "row_order", "sl", "department", "po_count", "po_value_lakh", "updated_by", "updated_at"]
+    cols = ["id", "period_id", "team", "row_order", "sl", "department", "po_count", "po_value_lakh", "updated_by", "updated_at"]
     out = []
     for r in cur.fetchall():
         item = dict(zip(cols, r))
@@ -8391,10 +8655,63 @@ def _fetch_purchase_summary2_rows(cur, period_id: int):
     return out
 
 
-def _seed_purchase_summary2_from_last_month(cur, target_period_id: int, source_period_id: Optional[int] = None):
+def _sync_purchase_summary2_legacy(cur, period_id: int, team: str):
+    norm_team = _normalize_purchase_team(team, allow_all=False)
+    tbl = _get_purchase_summary2_team_table(norm_team)
+    cur.execute(
+        "DELETE FROM purchase_summary2_entries WHERE period_id = %s AND COALESCE(team, 'A') = %s;",
+        (period_id, norm_team),
+    )
+    cur.execute(
+        f"""
+        INSERT INTO purchase_summary2_entries (
+            period_id, team, row_order, sl, department, po_count, po_value_lakh, updated_by, updated_at, created_at
+        )
+        SELECT period_id, %s, row_order, sl, department, po_count, po_value_lakh, updated_by, updated_at, created_at
+        FROM {tbl}
+        WHERE period_id = %s
+        ORDER BY row_order ASC, id ASC;
+        """,
+        (norm_team, period_id),
+    )
+
+
+def _seed_purchase_summary2_from_last_month(cur, target_period_id: int, source_period_id: Optional[int] = None, team: str = "A"):
     _ensure_purchase_summary2_table(cur)
-    cur.execute("SELECT COUNT(*) FROM purchase_summary2_entries WHERE period_id = %s;", (target_period_id,))
+    norm_team = _normalize_purchase_team(team, allow_all=False)
+    tbl = _get_purchase_summary2_team_table(norm_team)
+    cur.execute(
+        f"SELECT COUNT(*) FROM {tbl} WHERE period_id = %s;",
+        (target_period_id,),
+    )
     if cur.fetchone()[0] > 0:
+        return
+
+    if norm_team == "B" and source_period_id is None:
+        cur.execute(
+            """
+            INSERT INTO purchase_summary2_team_b (
+                period_id, row_order, sl, department, po_count, po_value_lakh, updated_by
+            )
+            SELECT %s, row_order, sl, department, 0, 0, 'team_b_template'
+            FROM purchase_summary2_team_a
+            WHERE period_id = %s
+            ORDER BY row_order ASC, id ASC;
+            """,
+            (target_period_id, target_period_id),
+        )
+        if cur.rowcount == 0:
+            for r_ord, sl, dept, _po_cnt, _po_val in PURCHASE_SUMMARY2_DEFAULTS:
+                cur.execute(
+                    """
+                    INSERT INTO purchase_summary2_team_b (
+                        period_id, row_order, sl, department, po_count, po_value_lakh, updated_by
+                    )
+                    VALUES (%s, %s, %s, %s, 0, 0, 'system_seed');
+                    """,
+                    (target_period_id, r_ord, sl, dept),
+                )
+        _sync_purchase_summary2_legacy(cur, target_period_id, "B")
         return
 
     src_id = source_period_id
@@ -8404,9 +8721,9 @@ def _seed_purchase_summary2_from_last_month(cur, target_period_id: int, source_p
             src_id = prev["id"]
     if not src_id:
         cur.execute(
-            """
+            f"""
             SELECT ps2.period_id
-            FROM purchase_summary2_entries ps2
+            FROM {tbl} ps2
             JOIN billing_periods bp ON bp.id = ps2.period_id
             WHERE ps2.period_id <> %s
             ORDER BY bp.start_date DESC, ps2.period_id DESC
@@ -8420,30 +8737,32 @@ def _seed_purchase_summary2_from_last_month(cur, target_period_id: int, source_p
 
     if src_id:
         cur.execute(
-            """
-            INSERT INTO purchase_summary2_entries (
+            f"""
+            INSERT INTO {tbl} (
                 period_id, row_order, sl, department, po_count, po_value_lakh, updated_by
             )
             SELECT %s, row_order, sl, department, po_count, po_value_lakh, 'copied_last_month'
-            FROM purchase_summary2_entries
+            FROM {tbl}
             WHERE period_id = %s
             ORDER BY row_order ASC, id ASC;
             """,
             (target_period_id, src_id),
         )
         if cur.rowcount > 0:
+            _sync_purchase_summary2_legacy(cur, target_period_id, norm_team)
             return
 
     for r_ord, sl, dept, po_cnt, po_val in PURCHASE_SUMMARY2_DEFAULTS:
         cur.execute(
-            """
-            INSERT INTO purchase_summary2_entries (
+            f"""
+            INSERT INTO {tbl} (
                 period_id, row_order, sl, department, po_count, po_value_lakh, updated_by
             )
             VALUES (%s, %s, %s, %s, %s, %s, 'system_seed');
             """,
-            (target_period_id, r_ord, sl, dept, po_cnt, po_val),
+            (target_period_id, r_ord, sl, dept, po_cnt if norm_team == "A" else 0, po_val if norm_team == "A" else 0),
         )
+    _sync_purchase_summary2_legacy(cur, target_period_id, norm_team)
 
 
 class PurchaseSummary2RowIn(BaseModel):
@@ -8455,17 +8774,19 @@ class PurchaseSummary2RowIn(BaseModel):
 
 class PurchaseSummary2SaveRequest(BaseModel):
     period_id: int
+    team: str = "A"
     rows: List[PurchaseSummary2RowIn]
     updated_by: Optional[str] = ""
 
 
 @app.get("/api/purchase/summary2")
-def get_purchase_summary2(period_id: Optional[int] = None):
+def get_purchase_summary2(period_id: Optional[int] = None, team: str = "all"):
     try:
         conn = db.get_db_connection()
         try:
             with conn.cursor() as cur:
                 _ensure_purchase_summary2_table(cur)
+                norm_team = _normalize_purchase_team(team, allow_all=True)
                 cur.execute(
                     """
                     SELECT id, period_code, period_label, start_date, end_date, is_closed
@@ -8491,12 +8812,13 @@ def get_purchase_summary2(period_id: Optional[int] = None):
                 previous_period = None
                 previous_rows = []
                 if target_pid is not None:
-                    _seed_purchase_summary2_from_last_month(cur, target_pid)
+                    seed_team = "A" if norm_team == "all" else norm_team
+                    _seed_purchase_summary2_from_last_month(cur, target_pid, team=seed_team)
                     conn.commit()
-                    rows = _fetch_purchase_summary2_rows(cur, target_pid)
+                    rows = _fetch_purchase_summary2_rows(cur, target_pid, team=norm_team)
                     previous_period = _get_prev_purchase_period(cur, target_pid)
                     if previous_period:
-                        previous_rows = _fetch_purchase_summary2_rows(cur, previous_period["id"])
+                        previous_rows = _fetch_purchase_summary2_rows(cur, previous_period["id"], team=norm_team)
 
                 total_count = sum(float(r.get("po_count") or 0) for r in rows)
                 total_value = round(sum(float(r.get("po_value_lakh") or 0) for r in rows), 2)
@@ -8504,12 +8826,13 @@ def get_purchase_summary2(period_id: Optional[int] = None):
                 all_rows = {}
                 if period_id is None and periods:
                     for p in periods:
-                        all_rows[str(p["id"])] = _fetch_purchase_summary2_rows(cur, p["id"])
+                        all_rows[str(p["id"])] = _fetch_purchase_summary2_rows(cur, p["id"], team=norm_team)
 
                 return {
                     "status": "ok",
                     "period_id": target_pid,
                     "page_no": 2,
+                    "team": norm_team,
                     "summary_name": "Summary 2",
                     "periods": periods,
                     "rows": rows,
@@ -8534,6 +8857,7 @@ def save_purchase_summary2(req: PurchaseSummary2SaveRequest):
         try:
             with conn.cursor() as cur:
                 _ensure_purchase_summary2_table(cur)
+                norm_team = _normalize_purchase_team(req.team, allow_all=False)
                 cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s;", (req.period_id,))
                 pr = cur.fetchone()
                 if not pr:
@@ -8541,11 +8865,15 @@ def save_purchase_summary2(req: PurchaseSummary2SaveRequest):
                 if pr[0]:
                     raise HTTPException(status_code=403, detail="This billing period is locked.")
 
-                cur.execute("DELETE FROM purchase_summary2_entries WHERE period_id = %s;", (req.period_id,))
+                tbl = _get_purchase_summary2_team_table(norm_team)
+                cur.execute(
+                    f"DELETE FROM {tbl} WHERE period_id = %s;",
+                    (req.period_id,),
+                )
                 for idx, row in enumerate(req.rows, start=1):
                     cur.execute(
-                        """
-                        INSERT INTO purchase_summary2_entries (
+                        f"""
+                        INSERT INTO {tbl} (
                             period_id, row_order, sl, department, po_count, po_value_lakh, updated_by, updated_at
                         )
                         VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP);
@@ -8560,9 +8888,10 @@ def save_purchase_summary2(req: PurchaseSummary2SaveRequest):
                             (req.updated_by or "").strip(),
                         ),
                     )
+                _sync_purchase_summary2_legacy(cur, req.period_id, norm_team)
                 conn.commit()
-                saved = _fetch_purchase_summary2_rows(cur, req.period_id)
-                return {"status": "ok", "message": "Purchase Summary 2 saved", "rows": saved}
+                saved = _fetch_purchase_summary2_rows(cur, req.period_id, team=norm_team)
+                return {"status": "ok", "message": f"Purchase Summary 2 saved to {tbl}", "table": tbl, "rows": saved}
         finally:
             db.release_db_connection(conn)
     except HTTPException:
@@ -8578,6 +8907,7 @@ def copy_purchase_summary2_last_month(req: PurchaseCopyLastMonthRequest):
         try:
             with conn.cursor() as cur:
                 _ensure_purchase_summary2_table(cur)
+                norm_team = _normalize_purchase_team(req.team, allow_all=False)
                 cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s;", (req.period_id,))
                 pr = cur.fetchone()
                 if not pr:
@@ -8589,13 +8919,17 @@ def copy_purchase_summary2_last_month(req: PurchaseCopyLastMonthRequest):
                 if not prev:
                     raise HTTPException(status_code=404, detail="No previous month found to copy from")
 
-                cur.execute("DELETE FROM purchase_summary2_entries WHERE period_id = %s;", (req.period_id,))
-                _seed_purchase_summary2_from_last_month(cur, req.period_id, source_period_id=prev["id"])
+                tbl = _get_purchase_summary2_team_table(norm_team)
+                cur.execute(
+                    f"DELETE FROM {tbl} WHERE period_id = %s;",
+                    (req.period_id,),
+                )
+                _seed_purchase_summary2_from_last_month(cur, req.period_id, source_period_id=prev["id"], team=norm_team)
                 conn.commit()
-                rows = _fetch_purchase_summary2_rows(cur, req.period_id)
+                rows = _fetch_purchase_summary2_rows(cur, req.period_id, team=norm_team)
                 return {
                     "status": "ok",
-                    "message": f"Loaded Summary 2 rows from {prev['period_label']}",
+                    "message": f"Loaded Team {norm_team} Summary 2 rows from {prev['period_label']}",
                     "previous_period": prev,
                     "rows": rows,
                 }

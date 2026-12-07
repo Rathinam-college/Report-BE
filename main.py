@@ -747,8 +747,10 @@ def create_period(req: PeriodCreate):
                 conn = db.get_db_connection()
                 try:
                     with conn.cursor() as cur:
-                        _seed_purchase_period_from_last_month(cur, new_period["id"], req.clone_from_period_id)
-                        _seed_purchase_summary2_from_last_month(cur, new_period["id"], req.clone_from_period_id)
+                        _seed_purchase_period_from_last_month(cur, new_period["id"], req.clone_from_period_id, team="A")
+                        _seed_purchase_summary2_from_last_month(cur, new_period["id"], req.clone_from_period_id, team="A")
+                        _seed_purchase_period_from_last_month(cur, new_period["id"], req.clone_from_period_id, team="B")
+                        _seed_purchase_summary2_from_last_month(cur, new_period["id"], req.clone_from_period_id, team="B")
                     conn.commit()
                 finally:
                     db.release_db_connection(conn)
@@ -764,8 +766,10 @@ def create_period(req: PeriodCreate):
             conn = db.get_db_connection()
             try:
                 with conn.cursor() as cur:
-                    _seed_purchase_period_from_last_month(cur, new_period["id"])
-                    _seed_purchase_summary2_from_last_month(cur, new_period["id"])
+                    _seed_purchase_period_from_last_month(cur, new_period["id"], team="A")
+                    _seed_purchase_summary2_from_last_month(cur, new_period["id"], team="A")
+                    _seed_purchase_period_from_last_month(cur, new_period["id"], team="B")
+                    _seed_purchase_summary2_from_last_month(cur, new_period["id"], team="B")
                 conn.commit()
             finally:
                 db.release_db_connection(conn)
@@ -8110,11 +8114,15 @@ def _normalize_purchase_team(team: Optional[str], allow_all: bool = True) -> str
     return "all" if allow_all else "A"
 
 
+def _norm_purchase_label(text: Any) -> str:
+    return " ".join(str(text or "").strip().lower().split())
+
+
 def _merge_purchase_summary1_teams(rows_a: List[Dict[str, Any]], rows_b: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     if not rows_b:
-        return rows_a
+        return [{**r, "team": "all"} for r in rows_a]
     if not rows_a:
-        return rows_b
+        return [{**r, "team": "all"} for r in rows_b]
 
     merged = []
     used_b = set()
@@ -8129,15 +8137,16 @@ def _merge_purchase_summary1_teams(rows_a: List[Dict[str, Any]], rows_b: List[Di
             return None
 
     for idx, ra in enumerate(rows_a):
-        desc_a = str(ra.get("description") or "").strip().lower()
+        desc_a = _norm_purchase_label(ra.get("description"))
         match_idx = None
         if desc_a:
             for j, rb in enumerate(rows_b):
-                if j not in used_b and str(rb.get("description") or "").strip().lower() == desc_a:
+                if j not in used_b and _norm_purchase_label(rb.get("description")) == desc_a:
                     match_idx = j
                     break
-        if match_idx is None and idx < len(rows_b) and idx not in used_b:
-            match_idx = idx
+        if match_idx is None and not desc_a and idx < len(rows_b) and idx not in used_b:
+            if not _norm_purchase_label(rows_b[idx].get("description")):
+                match_idx = idx
 
         item = dict(ra)
         if match_idx is not None:
@@ -8312,6 +8321,7 @@ class PurchaseSummarySaveRequest(BaseModel):
     period_id: int
     page_no: int = 1
     team: str = "A"
+    user_id: Optional[int] = None
     summary_name: str = "Summary 1"
     rows: List[PurchaseSummaryRowIn]
     updated_by: Optional[str] = ""
@@ -8321,6 +8331,42 @@ class PurchaseCopyLastMonthRequest(BaseModel):
     period_id: int
     page_no: int = 1
     team: str = "A"
+    user_id: Optional[int] = None
+
+
+def _check_purchase_team_permission(cur, user_id: Optional[int], team: str):
+    if user_id is None or int(user_id) == 1:
+        return
+    page_id = "purchase_team_b" if _normalize_purchase_team(team, allow_all=False) == "B" else "purchase_team_a"
+    cur.execute(
+        "SELECT role, username FROM users WHERE id = %s;",
+        (int(user_id),),
+    )
+    u_row = cur.fetchone()
+    if not u_row:
+        return
+    u_role, u_name = str(u_row[0] or "").lower(), str(u_row[1] or "").lower()
+    if u_name == "admin":
+        return
+    _ensure_user_page_permissions_table(cur)
+    cur.execute(
+        "SELECT can_access FROM user_page_permissions WHERE user_id = %s AND page_id = %s;",
+        (int(user_id), page_id),
+    )
+    up = cur.fetchone()
+    if up is not None:
+        if not bool(up[0]):
+            raise HTTPException(status_code=403, detail=f"Access restricted for Purchase Team {team} ({page_id})")
+        return
+    if u_role == "admin":
+        return
+    cur.execute(
+        "SELECT can_access FROM role_page_permissions WHERE role = %s AND page_id = %s;",
+        (u_role, page_id),
+    )
+    rp = cur.fetchone()
+    if rp is not None and not bool(rp[0]):
+        raise HTTPException(status_code=403, detail=f"Access restricted for Purchase Team {team} ({page_id})")
 
 
 @app.get("/api/purchase/summary1")
@@ -8396,6 +8442,7 @@ def save_purchase_summary1(req: PurchaseSummarySaveRequest):
             with conn.cursor() as cur:
                 _ensure_purchase_tables(cur)
                 norm_team = _normalize_purchase_team(req.team, allow_all=False)
+                _check_purchase_team_permission(cur, req.user_id, norm_team)
                 cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s;", (req.period_id,))
                 pr = cur.fetchone()
                 if not pr:
@@ -8449,6 +8496,7 @@ def copy_purchase_last_month(req: PurchaseCopyLastMonthRequest):
             with conn.cursor() as cur:
                 _ensure_purchase_tables(cur)
                 norm_team = _normalize_purchase_team(req.team, allow_all=False)
+                _check_purchase_team_permission(cur, req.user_id, norm_team)
                 cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s;", (req.period_id,))
                 pr = cur.fetchone()
                 if not pr:
@@ -8592,22 +8640,23 @@ def _ensure_purchase_summary2_table(cur):
 
 def _merge_purchase_summary2_teams(rows_a: List[Dict[str, Any]], rows_b: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     if not rows_b:
-        return rows_a
+        return [{**r, "team": "all"} for r in rows_a]
     if not rows_a:
-        return rows_b
+        return [{**r, "team": "all"} for r in rows_b]
 
     merged = []
     used_b = set()
     for idx, ra in enumerate(rows_a):
-        dept_a = str(ra.get("department") or "").strip().lower()
+        dept_a = _norm_purchase_label(ra.get("department"))
         match_idx = None
         if dept_a:
             for j, rb in enumerate(rows_b):
-                if j not in used_b and str(rb.get("department") or "").strip().lower() == dept_a:
+                if j not in used_b and _norm_purchase_label(rb.get("department")) == dept_a:
                     match_idx = j
                     break
-        if match_idx is None and idx < len(rows_b) and idx not in used_b:
-            match_idx = idx
+        if match_idx is None and not dept_a and idx < len(rows_b) and idx not in used_b:
+            if not _norm_purchase_label(rows_b[idx].get("department")):
+                match_idx = idx
 
         item = dict(ra)
         if match_idx is not None:
@@ -8775,6 +8824,7 @@ class PurchaseSummary2RowIn(BaseModel):
 class PurchaseSummary2SaveRequest(BaseModel):
     period_id: int
     team: str = "A"
+    user_id: Optional[int] = None
     rows: List[PurchaseSummary2RowIn]
     updated_by: Optional[str] = ""
 
@@ -8858,6 +8908,7 @@ def save_purchase_summary2(req: PurchaseSummary2SaveRequest):
             with conn.cursor() as cur:
                 _ensure_purchase_summary2_table(cur)
                 norm_team = _normalize_purchase_team(req.team, allow_all=False)
+                _check_purchase_team_permission(cur, req.user_id, norm_team)
                 cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s;", (req.period_id,))
                 pr = cur.fetchone()
                 if not pr:
@@ -8908,6 +8959,7 @@ def copy_purchase_summary2_last_month(req: PurchaseCopyLastMonthRequest):
             with conn.cursor() as cur:
                 _ensure_purchase_summary2_table(cur)
                 norm_team = _normalize_purchase_team(req.team, allow_all=False)
+                _check_purchase_team_permission(cur, req.user_id, norm_team)
                 cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s;", (req.period_id,))
                 pr = cur.fetchone()
                 if not pr:

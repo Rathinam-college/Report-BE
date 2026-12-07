@@ -883,6 +883,7 @@ MIGRATION_STEPS = [
             CREATE TABLE IF NOT EXISTS transport_census_{fk} (LIKE transport_census_entries INCLUDING DEFAULTS);
             ALTER TABLE transport_census_{fk} ADD COLUMN IF NOT EXISTS cctv_replacement NUMERIC(14, 2) DEFAULT 0.00;
             ALTER TABLE transport_census_{fk} ADD COLUMN IF NOT EXISTS parking_fastag NUMERIC(14, 2) DEFAULT 0.00;
+            ALTER TABLE transport_census_{fk} ADD COLUMN IF NOT EXISTS emi_cost NUMERIC(14, 2) DEFAULT 0.00;
             ALTER TABLE transport_census_{fk} DROP CONSTRAINT IF EXISTS uq_transport_census_{fk}_period;
             ALTER TABLE transport_census_{fk} ADD CONSTRAINT uq_transport_census_{fk}_period UNIQUE (period_id);
             INSERT INTO transport_census_{fk}
@@ -891,6 +892,7 @@ MIGRATION_STEPS = [
 
             CREATE TABLE IF NOT EXISTS transport_vehicles_{fk} (LIKE transport_vehicle_entries INCLUDING DEFAULTS);
             ALTER TABLE transport_vehicles_{fk} ADD COLUMN IF NOT EXISTS cctv_replacement NUMERIC(15, 2) DEFAULT 0.0;
+            ALTER TABLE transport_vehicles_{fk} ADD COLUMN IF NOT EXISTS emi_cost NUMERIC(15, 2) DEFAULT 0.0;
             INSERT INTO transport_vehicles_{fk}
             SELECT * FROM transport_vehicle_entries
             WHERE LOWER(branch) = '{fk}'

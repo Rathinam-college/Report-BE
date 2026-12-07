@@ -300,6 +300,12 @@ def ensure_schema_compatibility():
         "ALTER TABLE transport_census_university ADD COLUMN IF NOT EXISTS parking_fastag NUMERIC(14, 2) DEFAULT 0.00;",
         "ALTER TABLE transport_census_common ADD COLUMN IF NOT EXISTS parking_fastag NUMERIC(14, 2) DEFAULT 0.00;",
         "ALTER TABLE transport_vehicle_entries ADD COLUMN IF NOT EXISTS cctv_replacement NUMERIC(15, 2) DEFAULT 0.0;",
+        "ALTER TABLE transport_census_entries ADD COLUMN IF NOT EXISTS emi_cost NUMERIC(14, 2) DEFAULT 0.00;",
+        "ALTER TABLE transport_census_kpm ADD COLUMN IF NOT EXISTS emi_cost NUMERIC(14, 2) DEFAULT 0.00;",
+        "ALTER TABLE transport_census_rps ADD COLUMN IF NOT EXISTS emi_cost NUMERIC(14, 2) DEFAULT 0.00;",
+        "ALTER TABLE transport_census_university ADD COLUMN IF NOT EXISTS emi_cost NUMERIC(14, 2) DEFAULT 0.00;",
+        "ALTER TABLE transport_census_common ADD COLUMN IF NOT EXISTS emi_cost NUMERIC(14, 2) DEFAULT 0.00;",
+        "ALTER TABLE transport_vehicle_entries ADD COLUMN IF NOT EXISTS emi_cost NUMERIC(15, 2) DEFAULT 0.0;",
         "ALTER TABLE audit_non_academic_reports ADD COLUMN IF NOT EXISTS remarks TEXT DEFAULT '';",
         "ALTER TABLE audit_non_academic_reports ADD COLUMN IF NOT EXISTS max_score NUMERIC(10,2) DEFAULT NULL;",
         """
@@ -1874,7 +1880,8 @@ def get_matrix(module: str = "food", branch: Optional[str] = None):
                 """
                 SELECT period_id, branch,
                        COALESCE(SUM(parking_fastag), 0) AS sum_park,
-                       COALESCE(SUM(cctv_replacement), 0) AS sum_cctv
+                       COALESCE(SUM(cctv_replacement), 0) AS sum_cctv,
+                       COALESCE(SUM(emi_cost), 0) AS sum_emi
                 FROM transport_vehicle_entries
                 GROUP BY period_id, branch;
                 """
@@ -1883,6 +1890,7 @@ def get_matrix(module: str = "food", branch: Optional[str] = None):
                 (str(vr.get("branch") or "Common"), str(vr["period_id"])): {
                     "sum_park": float(vr["sum_park"] or 0),
                     "sum_cctv": float(vr["sum_cctv"] or 0),
+                    "sum_emi": float(vr["sum_emi"] or 0),
                 }
                 for vr in (veh_extra_rows or [])
             }
@@ -1900,6 +1908,8 @@ def get_matrix(module: str = "food", branch: Optional[str] = None):
                         conv["parking_fastag"] = extra["sum_park"]
                     if not (conv.get("cctv_replacement") or 0) and extra["sum_cctv"] > 0:
                         conv["cctv_replacement"] = extra["sum_cctv"]
+                    if not (conv.get("emi_cost") or 0) and extra["sum_emi"] > 0:
+                        conv["emi_cost"] = extra["sum_emi"]
                 c_metrics = tr.get("custom_metrics") or {}
                 if isinstance(c_metrics, str):
                     try:
@@ -1933,6 +1943,7 @@ def get_matrix(module: str = "food", branch: Optional[str] = None):
                     tot_employee_cost = 0.0
                     tot_parking_fastag = 0.0
                     tot_cctv_replacement = 0.0
+                    tot_emi_cost = 0.0
                     tot_cab_billing = 0.0
                     tot_total_expenses = 0.0
                     tot_fee_demand = 0.0
@@ -1967,6 +1978,7 @@ def get_matrix(module: str = "food", branch: Optional[str] = None):
                             tot_employee_cost += float(b_census.get("employee_cost") or 0.0)
                             tot_parking_fastag += float(b_census.get("parking_fastag") or 0.0)
                             tot_cctv_replacement += float(b_census.get("cctv_replacement") or 0.0)
+                            tot_emi_cost += float(b_census.get("emi_cost") or 0.0)
                             tot_cab_billing += float(b_census.get("cab_billing") or 0.0)
                             tot_total_expenses += float(b_census.get("total_expenses") or 0.0)
                             tot_fee_demand += float(b_census.get("fee_demand") or 0.0)
@@ -1997,6 +2009,7 @@ def get_matrix(module: str = "food", branch: Optional[str] = None):
                             "employee_cost": round(tot_employee_cost, 2),
                             "parking_fastag": round(tot_parking_fastag, 2),
                             "cctv_replacement": round(tot_cctv_replacement, 2),
+                            "emi_cost": round(tot_emi_cost, 2),
                             "cab_billing": round(tot_cab_billing, 2),
                             "total_expenses": round(tot_total_expenses, 2),
                             "fee_demand": round(tot_fee_demand, 2),
@@ -3919,10 +3932,11 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
     cctv_replacement = float(_clean_num(get_f("cctv_replacement", 0.0)))
     employee_cost = float(_clean_num(get_f("employee_cost", 0.0)))
     parking_fastag = float(_clean_num(get_f("parking_fastag", 0.0)))
+    emi_cost = float(_clean_num(get_f("emi_cost", 0.0)))
 
-    # Row 16: Total Expenses = SUM(fuel + fc + statutory + repair + other + cctv + employee + parking)
+    # Row 16: Total Expenses = SUM(fuel + fc + statutory + repair + other + cctv + employee + parking + emi)
     total_expenses = (fuel_expenses + fc_cost + statutory_cost + repair_maintenance_cost + 
-                      other_cost + cctv_replacement + employee_cost + parking_fastag)
+                      other_cost + cctv_replacement + employee_cost + parking_fastag + emi_cost)
 
     fee_demand = float(_clean_num(get_f("fee_demand", 0.0)))
     fee_discount = float(_clean_num(get_f("fee_discount", 0.0)))
@@ -3991,7 +4005,7 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
         period_id, branch, vehicles_count, passengers_count, students_count, staff_count,
         approved_kms, actual_kms, additional_kms, excess_kms_rps, excess_km_billed_rps,
         fuel_expenses, diesel_litres, fc_cost, statutory_cost,
-        repair_maintenance_cost, other_cost, cctv_replacement, employee_cost, parking_fastag, total_expenses,
+        repair_maintenance_cost, other_cost, cctv_replacement, employee_cost, parking_fastag, emi_cost, total_expenses,
         fee_demand, fee_discount, fee_collected, fee_unpaid,
         rps_monthly_billing, staff_travel_deduction, additional_kms_billed_rps, additional_kms_others_billing, cab_billing, cumulative_income,
         approved_budget, cumulative_budget_spent, balance,
@@ -4004,7 +4018,7 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
         %s, %s, %s, %s, %s, %s,
         %s, %s, %s, %s, %s,
         %s, %s, %s, %s,
-        %s, %s, %s, %s, %s, %s,
+        %s, %s, %s, %s, %s, %s, %s,
         %s, %s, %s, %s,
         %s, %s, %s, %s, %s, %s,
         %s, %s, %s,
@@ -4033,6 +4047,7 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
         cctv_replacement = EXCLUDED.cctv_replacement,
         employee_cost = EXCLUDED.employee_cost,
         parking_fastag = EXCLUDED.parking_fastag,
+        emi_cost = EXCLUDED.emi_cost,
         total_expenses = EXCLUDED.total_expenses,
         fee_demand = EXCLUDED.fee_demand,
         fee_discount = EXCLUDED.fee_discount,
@@ -4068,7 +4083,7 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
         period_id, b_val, vehicles_count, passengers_count, students_count, staff_count,
         approved_kms, actual_kms, additional_kms, excess_kms_rps, excess_km_billed_rps,
         fuel_expenses, diesel_litres, fc_cost, statutory_cost,
-        repair_maintenance_cost, other_cost, cctv_replacement, employee_cost, parking_fastag, total_expenses,
+        repair_maintenance_cost, other_cost, cctv_replacement, employee_cost, parking_fastag, emi_cost, total_expenses,
         fee_demand, fee_discount, fee_collected, fee_unpaid,
         rps_monthly_billing, staff_travel_deduction, additional_kms_billed_rps, additional_kms_others_billing, cab_billing, cumulative_income,
         approved_budget, cumulative_budget_spent, balance,
@@ -4388,10 +4403,11 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
     cctv_replacement = float(_clean_num(get_f("cctv_replacement", 0.0)))
     employee_cost = float(_clean_num(get_f("employee_cost", 0.0)))
     parking_fastag = float(_clean_num(get_f("parking_fastag", 0.0)))
+    emi_cost = float(_clean_num(get_f("emi_cost", 0.0)))
 
-    # Row 16: Total Expenses = SUM(fuel + fc + statutory + repair + other + cctv + employee + parking)
+    # Row 16: Total Expenses = SUM(fuel + fc + statutory + repair + other + cctv + employee + parking + emi)
     total_expenses = (fuel_expenses + fc_cost + statutory_cost + repair_maintenance_cost + 
-                      other_cost + cctv_replacement + employee_cost + parking_fastag)
+                      other_cost + cctv_replacement + employee_cost + parking_fastag + emi_cost)
 
     fee_demand = float(_clean_num(get_f("fee_demand", 0.0)))
     fee_discount = float(_clean_num(get_f("fee_discount", 0.0)))
@@ -4460,7 +4476,7 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
         period_id, branch, vehicles_count, passengers_count, students_count, staff_count,
         approved_kms, actual_kms, additional_kms, excess_kms_rps, excess_km_billed_rps,
         fuel_expenses, diesel_litres, fc_cost, statutory_cost,
-        repair_maintenance_cost, other_cost, cctv_replacement, employee_cost, parking_fastag, total_expenses,
+        repair_maintenance_cost, other_cost, cctv_replacement, employee_cost, parking_fastag, emi_cost, total_expenses,
         fee_demand, fee_discount, fee_collected, fee_unpaid,
         rps_monthly_billing, staff_travel_deduction, additional_kms_billed_rps, additional_kms_others_billing, cab_billing, cumulative_income,
         approved_budget, cumulative_budget_spent, balance,
@@ -4473,7 +4489,7 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
         %s, %s, %s, %s, %s, %s,
         %s, %s, %s, %s, %s,
         %s, %s, %s, %s,
-        %s, %s, %s, %s, %s, %s,
+        %s, %s, %s, %s, %s, %s, %s,
         %s, %s, %s, %s,
         %s, %s, %s, %s, %s, %s,
         %s, %s, %s,
@@ -4502,6 +4518,7 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
         cctv_replacement = EXCLUDED.cctv_replacement,
         employee_cost = EXCLUDED.employee_cost,
         parking_fastag = EXCLUDED.parking_fastag,
+        emi_cost = EXCLUDED.emi_cost,
         total_expenses = EXCLUDED.total_expenses,
         fee_demand = EXCLUDED.fee_demand,
         fee_discount = EXCLUDED.fee_discount,
@@ -4537,7 +4554,7 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
         period_id, b_val, vehicles_count, passengers_count, students_count, staff_count,
         approved_kms, actual_kms, additional_kms, excess_kms_rps, excess_km_billed_rps,
         fuel_expenses, diesel_litres, fc_cost, statutory_cost,
-        repair_maintenance_cost, other_cost, cctv_replacement, employee_cost, parking_fastag, total_expenses,
+        repair_maintenance_cost, other_cost, cctv_replacement, employee_cost, parking_fastag, emi_cost, total_expenses,
         fee_demand, fee_discount, fee_collected, fee_unpaid,
         rps_monthly_billing, staff_travel_deduction, additional_kms_billed_rps, additional_kms_others_billing, cab_billing, cumulative_income,
         approved_budget, cumulative_budget_spent, balance,
@@ -5166,7 +5183,7 @@ def update_transport_budget_tracking(req: Dict[str, Any]):
                     for it in items:
                         p_name = it.get("param") or it.get("param_name")
                         is_tot = bool(it.get("isTotal") or it.get("is_total"))
-                        is_blk = bool(it.get("isBlank") or it.get("is_blank"))
+                        is_blk = False if str(p_name or "").strip().upper() == "EMI" else bool(it.get("isBlank") or it.get("is_blank"))
                         amt = c_total if is_tot else float(_clean_num(it.get("amount", 0.0)))
                         cur.execute("""
                             INSERT INTO transport_budget_tracking (
@@ -5174,6 +5191,7 @@ def update_transport_budget_tracking(req: Dict[str, Any]):
                             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
                             ON CONFLICT (branch, param_name) DO UPDATE SET
                                 sanctioned_amount = EXCLUDED.sanctioned_amount,
+                                is_blank = EXCLUDED.is_blank,
                                 color = COALESCE(EXCLUDED.color, transport_budget_tracking.color),
                                 bg = COALESCE(EXCLUDED.bg, transport_budget_tracking.bg),
                                 updated_at = CURRENT_TIMESTAMP;
@@ -5189,7 +5207,7 @@ def update_transport_budget_tracking(req: Dict[str, Any]):
                         for it in items:
                             p_name = it.get("param") or it.get("param_name")
                             is_tot = bool(it.get("isTotal") or it.get("is_total"))
-                            is_blk = bool(it.get("isBlank") or it.get("is_blank"))
+                            is_blk = False if str(p_name or "").strip().upper() == "EMI" else bool(it.get("isBlank") or it.get("is_blank"))
                             amt = c_total if is_tot else float(_clean_num(it.get("amount", 0.0)))
                             cur.execute(f"""
                                 INSERT INTO {ded_tbl} (
@@ -5197,6 +5215,7 @@ def update_transport_budget_tracking(req: Dict[str, Any]):
                                 ) VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
                                 ON CONFLICT (param_name) DO UPDATE SET
                                     sanctioned_amount = EXCLUDED.sanctioned_amount,
+                                    is_blank = EXCLUDED.is_blank,
                                     color = COALESCE(EXCLUDED.color, {ded_tbl}.color),
                                     bg = COALESCE(EXCLUDED.bg, {ded_tbl}.bg),
                                     updated_at = CURRENT_TIMESTAMP;
@@ -5246,7 +5265,7 @@ def update_transport_budget_tracking(req: Dict[str, Any]):
             for item in line_items:
                 p_name = item.get("param") or item.get("param_name")
                 is_total = bool(item.get("isTotal") or item.get("is_total"))
-                is_blank = bool(item.get("isBlank") or item.get("is_blank"))
+                is_blank = False if str(p_name or "").strip().upper() == "EMI" else bool(item.get("isBlank") or item.get("is_blank"))
                 amt = computed_total if is_total else float(_clean_num(item.get("amount", 0.0)))
                     
                 cur.execute("""
@@ -5255,6 +5274,7 @@ def update_transport_budget_tracking(req: Dict[str, Any]):
                     ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
                     ON CONFLICT (branch, param_name) DO UPDATE SET
                         sanctioned_amount = EXCLUDED.sanctioned_amount,
+                        is_blank = EXCLUDED.is_blank,
                         color = COALESCE(EXCLUDED.color, transport_budget_tracking.color),
                         bg = COALESCE(EXCLUDED.bg, transport_budget_tracking.bg),
                         updated_at = CURRENT_TIMESTAMP;
@@ -5275,7 +5295,7 @@ def update_transport_budget_tracking(req: Dict[str, Any]):
                 for item in line_items:
                     p_name = item.get("param") or item.get("param_name")
                     is_total = bool(item.get("isTotal") or item.get("is_total"))
-                    is_blank = bool(item.get("isBlank") or item.get("is_blank"))
+                    is_blank = False if str(p_name or "").strip().upper() == "EMI" else bool(item.get("isBlank") or item.get("is_blank"))
                     amt = computed_total if is_total else float(_clean_num(item.get("amount", 0.0)))
                     cur.execute(f"""
                         INSERT INTO {dedicated_tbl} (
@@ -5283,6 +5303,7 @@ def update_transport_budget_tracking(req: Dict[str, Any]):
                         ) VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
                         ON CONFLICT (param_name) DO UPDATE SET
                             sanctioned_amount = EXCLUDED.sanctioned_amount,
+                            is_blank = EXCLUDED.is_blank,
                             color = COALESCE(EXCLUDED.color, {dedicated_tbl}.color),
                             bg = COALESCE(EXCLUDED.bg, {dedicated_tbl}.bg),
                             updated_at = CURRENT_TIMESTAMP;
@@ -5663,6 +5684,7 @@ def get_transport_vehicles(period_id: Optional[str] = None, branch: Optional[str
                            SUM(tve.cctv_replacement) AS cctv_replacement,
                            SUM(tve.employee_cost) AS employee_cost,
                            SUM(tve.other_cost) AS other_cost,
+                           SUM(tve.emi_cost) AS emi_cost,
                            SUM(tve.total_expenses) AS total_expenses,
                            SUM(tve.diesel_litres) AS diesel_litres,
                            SUM(tve.km_run) AS km_run,
@@ -5690,6 +5712,7 @@ def get_transport_vehicles(period_id: Optional[str] = None, branch: Optional[str
                            SUM(tve.cctv_replacement) AS cctv_replacement,
                            SUM(tve.employee_cost) AS employee_cost,
                            SUM(tve.other_cost) AS other_cost,
+                           SUM(tve.emi_cost) AS emi_cost,
                            SUM(tve.total_expenses) AS total_expenses,
                            SUM(tve.diesel_litres) AS diesel_litres,
                            SUM(tve.km_run) AS km_run,
@@ -5725,6 +5748,7 @@ def get_transport_vehicles(period_id: Optional[str] = None, branch: Optional[str
             tot_cctv = sum(r.get("cctv_replacement", 0) for r in clean_rows)
             tot_emp = sum(r.get("employee_cost", 0) for r in clean_rows)
             tot_oth = sum(r.get("other_cost", 0) for r in clean_rows)
+            tot_emi = sum(r.get("emi_cost", 0) for r in clean_rows)
             tot_exp = sum(r.get("total_expenses", 0) for r in clean_rows)
             tot_diesel = sum(r.get("diesel_litres", 0) for r in clean_rows)
             tot_km = sum(r.get("km_run", 0) for r in clean_rows)
@@ -5740,6 +5764,7 @@ def get_transport_vehicles(period_id: Optional[str] = None, branch: Optional[str
                 "cctv_replacement": tot_cctv,
                 "employee_cost": tot_emp,
                 "other_cost": tot_oth,
+                "emi_cost": tot_emi,
                 "total_expenses": tot_exp,
                 "diesel_litres": tot_diesel,
                 "km_run": tot_km,
@@ -5860,7 +5885,7 @@ def get_transport_vehicles(period_id: Optional[str] = None, branch: Optional[str
                 """
                 SELECT id, period_id, branch, vehicle_no, make, model, 
                        fuel_expenses, fc_cost, statutory_cost, repair_maintenance, 
-                       parking_fastag, cctv_replacement, employee_cost, other_cost, total_expenses, 
+                       parking_fastag, cctv_replacement, employee_cost, other_cost, emi_cost, total_expenses, 
                        diesel_litres, km_run, mileage, display_order, remarks, created_at
                 FROM transport_vehicle_entries
                 WHERE period_id = %s
@@ -5874,7 +5899,7 @@ def get_transport_vehicles(period_id: Optional[str] = None, branch: Optional[str
                 f"""
                 SELECT id, period_id, branch, vehicle_no, make, model, 
                        fuel_expenses, fc_cost, statutory_cost, repair_maintenance, 
-                       parking_fastag, cctv_replacement, employee_cost, other_cost, total_expenses, 
+                       parking_fastag, cctv_replacement, employee_cost, other_cost, emi_cost, total_expenses, 
                        diesel_litres, km_run, mileage, display_order, remarks, created_at
                 FROM {veh_tbl}
                 WHERE period_id = %s AND LOWER(branch) = LOWER(%s)
@@ -5904,6 +5929,7 @@ def get_transport_vehicles(period_id: Optional[str] = None, branch: Optional[str
         tot_cctv = sum(r.get("cctv_replacement", 0) for r in clean_rows)
         tot_emp = sum(r.get("employee_cost", 0) for r in clean_rows)
         tot_oth = sum(r.get("other_cost", 0) for r in clean_rows)
+        tot_emi = sum(r.get("emi_cost", 0) for r in clean_rows)
         tot_exp = sum(r.get("total_expenses", 0) for r in clean_rows)
         tot_diesel = sum(r.get("diesel_litres", 0) for r in clean_rows)
         tot_km = sum(r.get("km_run", 0) for r in clean_rows)
@@ -5919,6 +5945,7 @@ def get_transport_vehicles(period_id: Optional[str] = None, branch: Optional[str
             "cctv_replacement": tot_cctv,
             "employee_cost": tot_emp,
             "other_cost": tot_oth,
+            "emi_cost": tot_emi,
             "total_expenses": tot_exp,
             "diesel_litres": tot_diesel,
             "km_run": tot_km,
@@ -6020,6 +6047,7 @@ def save_transport_vehicles(req: Dict[str, Any]):
                 tot_cctv = 0.0
                 tot_emp = 0.0
                 tot_oth = 0.0
+                tot_emi = 0.0
                 tot_diesel = 0.0
                 tot_km = 0.0
 
@@ -6027,9 +6055,9 @@ def save_transport_vehicles(req: Dict[str, Any]):
                 INSERT INTO transport_vehicle_entries (
                     period_id, branch, vehicle_no, make, model, 
                     fuel_expenses, fc_cost, statutory_cost, repair_maintenance, 
-                    parking_fastag, cctv_replacement, employee_cost, other_cost, total_expenses, 
+                    parking_fastag, cctv_replacement, employee_cost, other_cost, emi_cost, total_expenses, 
                     diesel_litres, km_run, mileage, display_order, remarks
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING id;
                 """
 
@@ -6053,10 +6081,11 @@ def save_transport_vehicles(req: Dict[str, Any]):
                     cctv = float(_clean_num(v.get("cctv_replacement", 0)))
                     emp = float(_clean_num(v.get("employee_cost", 0)))
                     oth = float(_clean_num(v.get("other_cost", 0)))
+                    emi = float(_clean_num(v.get("emi_cost", 0)))
                     diesel = float(_clean_num(v.get("diesel_litres", 0)))
                     km = float(_clean_num(v.get("km_run", 0)))
 
-                    row_tot = fuel + fc + stat + rep + park + cctv + emp + oth
+                    row_tot = fuel + fc + stat + rep + park + cctv + emp + oth + emi
                     row_mila = round(km / diesel, 2) if diesel > 0 else 0.0
 
                     tot_fuel += fuel
@@ -6067,12 +6096,13 @@ def save_transport_vehicles(req: Dict[str, Any]):
                     tot_cctv += cctv
                     tot_emp += emp
                     tot_oth += oth
+                    tot_emi += emi
                     tot_diesel += diesel
                     tot_km += km
 
                     cur.execute(ins_sql, (
                         period_id, branch, v_no, make, model,
-                        fuel, fc, stat, rep, park, cctv, emp, oth, row_tot,
+                        fuel, fc, stat, rep, park, cctv, emp, oth, emi, row_tot,
                         diesel, km, row_mila, order, remarks
                     ))
                     r_id = cur.fetchone()[0]
@@ -6080,7 +6110,7 @@ def save_transport_vehicles(req: Dict[str, Any]):
 
                 # 2. Sync to transport_census_entries
                 bus_count = len(vehicles)
-                tot_exp = tot_fuel + tot_fc + tot_stat + tot_rep + tot_park + tot_cctv + tot_emp + tot_oth
+                tot_exp = tot_fuel + tot_fc + tot_stat + tot_rep + tot_park + tot_cctv + tot_emp + tot_oth + tot_emi
                 census_update = {
                     "vehicles_count": f"{bus_count} Buses" if bus_count > 0 else "0",
                     "fuel_expenses": tot_fuel,
@@ -6091,6 +6121,7 @@ def save_transport_vehicles(req: Dict[str, Any]):
                     "cctv_replacement": tot_cctv,
                     "employee_cost": tot_emp,
                     "other_cost": tot_oth,
+                    "emi_cost": tot_emi,
                     "total_expenses": tot_exp,
                     "diesel_litres": tot_diesel,
                     "actual_kms": tot_km
@@ -6222,6 +6253,7 @@ def delete_transport_vehicle(vehicle_id: int):
                    COALESCE(sum(parking_fastag), 0) as park,
                    COALESCE(sum(employee_cost), 0) as emp,
                    COALESCE(sum(other_cost), 0) as oth,
+                   COALESCE(sum(emi_cost), 0) as emi,
                    COALESCE(sum(total_expenses), 0) as tot_exp,
                    COALESCE(sum(diesel_litres), 0) as diesel,
                    COALESCE(sum(km_run), 0) as km
@@ -6241,6 +6273,7 @@ def delete_transport_vehicle(vehicle_id: int):
         tot_pk = float(remaining["park"]) if remaining else 0.0
         tot_em = float(remaining["emp"]) if remaining else 0.0
         tot_ot = float(remaining["oth"]) if remaining else 0.0
+        tot_emi = float(remaining["emi"]) if remaining else 0.0
         tot_ex = float(remaining["tot_exp"]) if remaining else 0.0
         tot_dl = float(remaining["diesel"]) if remaining else 0.0
         tot_km = float(remaining["km"]) if remaining else 0.0
@@ -6257,6 +6290,7 @@ def delete_transport_vehicle(vehicle_id: int):
                     "cctv_replacement": tot_cctv,
                     "employee_cost": tot_em,
                     "other_cost": tot_ot,
+                    "emi_cost": tot_emi,
                     "total_expenses": tot_ex,
                     "diesel_litres": tot_dl,
                     "actual_kms": tot_km,

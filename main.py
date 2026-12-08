@@ -1368,12 +1368,21 @@ def sync_food_budget_tracking():
                     if target_head:
                         budget_head_sums[target_head][str(pid)] = budget_head_sums[target_head].get(str(pid), 0.0) + amount
 
+                cur.execute("""
+                    SELECT id, period_code
+                    FROM billing_periods
+                    WHERE module = 'food';
+                """)
+                food_code_to_pid = {str(pcode or '').strip(): str(pid) for pid, pcode in cur.fetchall() if pcode}
+
                 for b_head, period_dict in budget_head_sums.items():
-                    jun_val = period_dict.get('12', 0.0)
-                    jul_val = period_dict.get('14', 0.0)
-                    aug_val = period_dict.get('18', 0.0)
-                    sep_val = period_dict.get('19', 0.0)
-                    oct_val = period_dict.get('311', 0.0)
+                    jun_val = period_dict.get(food_code_to_pid.get('2026-06', '12'), period_dict.get('12', 0.0))
+                    jul_val = period_dict.get(food_code_to_pid.get('2026-07', '14'), period_dict.get('14', 0.0))
+                    aug_val = period_dict.get(food_code_to_pid.get('2026-08', '18'), period_dict.get('18', 0.0))
+                    sep_val = period_dict.get(food_code_to_pid.get('2026-09', '19'), period_dict.get('19', 0.0))
+                    oct_val = period_dict.get(food_code_to_pid.get('2026-10', '311'), period_dict.get('311', 0.0))
+                    nov_val = period_dict.get(food_code_to_pid.get('2026-11', ''), 0.0)
+                    dec_val = period_dict.get(food_code_to_pid.get('2026-12', ''), 0.0)
                     cur.execute("""
                         UPDATE food_budget_tracking
                         SET jun_26_actual = %s,
@@ -1381,10 +1390,12 @@ def sync_food_budget_tracking():
                             aug_26_actual = %s,
                             sep_26_actual = %s,
                             oct_26_actual = %s,
+                            nov_26_actual = %s,
+                            dec_26_actual = %s,
                             monthly_actuals = %s,
                             updated_at = CURRENT_TIMESTAMP
                         WHERE budget_head = %s;
-                    """, (jun_val, jul_val, aug_val, sep_val, oct_val, json.dumps(period_dict), b_head))
+                    """, (jun_val, jul_val, aug_val, sep_val, oct_val, nov_val, dec_val, json.dumps(period_dict), b_head))
 
                 conn.commit()
                 return {"status": "success", "message": "Food budget tracking synced successfully from monthly ledger"}

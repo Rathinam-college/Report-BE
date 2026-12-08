@@ -1307,7 +1307,7 @@ def seed_audit_master_and_initial_data():
         with conn.cursor() as cur:
             internal_depts = [
                 (1, "Hostel - 1 (Sabari Hospitality)", "", "QMS - 9001:2015", "12"),
-                (2, "Hostel - 2 (Divas 1 & 2)", "", "QMS - 9001:2015", "12"),
+                (2, "Hostel - 2 (Divas1&2)", "", "QMS - 9001:2015", "12"),
                 (3, "Food", "", "QMS - 9001:2015", "12"),
                 (4, "Transport", "", "QMS - 9001:2015", "12"),
             ]
@@ -1392,22 +1392,133 @@ def seed_audit_master_and_initial_data():
                         (fy_id, p_code, p_lbl, s_dt, e_dt, op_days),
                     )
 
-            # Targeted fix ONLY for duplicate no-space 'RGU(Chanakya & CV raman block)' in audit_non_academic_reports
+            # Convert RCAS (Chanakya & CV raman block) & no-space RGU(Chanakya & CV raman block) -> RGU (Chanakya & CV raman block)
             cur.execute(
                 """
-                DELETE FROM audit_non_academic_reports a
-                USING audit_non_academic_reports b
-                WHERE a.period_id = b.period_id
-                  AND TRIM(a.department) = 'RGU(Chanakya & CV raman block)'
-                  AND TRIM(b.department) = 'RGU (Chanakya & CV raman block)'
-                  AND COALESCE(a.total_score, 0) <= COALESCE(b.total_score, 0);
+                DELETE FROM audit_master_departments
+                WHERE topic IN ('non_academic_report', 'non_academic_schedule')
+                  AND TRIM(department) IN ('RCAS (Chanakya & CV raman block)', 'RGU(Chanakya & CV raman block)')
+                  AND EXISTS (
+                      SELECT 1 FROM audit_master_departments m2
+                      WHERE m2.topic = audit_master_departments.topic
+                        AND TRIM(m2.department) = 'RGU (Chanakya & CV raman block)'
+                  );
                 """
             )
             cur.execute(
                 """
+                UPDATE audit_master_departments
+                SET department = 'RGU (Chanakya & CV raman block)', s_no = 3
+                WHERE topic IN ('non_academic_report', 'non_academic_schedule')
+                  AND TRIM(department) IN ('RCAS (Chanakya & CV raman block)', 'RGU(Chanakya & CV raman block)');
+                """
+            )
+
+            # audit_non_academic_reports: convert RCAS / no-space RGU -> RGU (Chanakya & CV raman block) keeping richer score
+            cur.execute(
+                """
                 UPDATE audit_non_academic_reports
-                SET department = 'RGU (Chanakya & CV raman block)'
-                WHERE TRIM(department) = 'RGU(Chanakya & CV raman block)';
+                SET department = 'RGU (Chanakya & CV raman block)', s_no = 3
+                WHERE TRIM(department) IN ('RCAS (Chanakya & CV raman block)', 'RGU(Chanakya & CV raman block)');
+                """
+            )
+            cur.execute(
+                """
+                DELETE FROM audit_non_academic_reports a
+                USING (
+                    SELECT id,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY period_id, department
+                               ORDER BY COALESCE(total_score, 0) DESC,
+                                        (CASE WHEN max_score IS NOT NULL AND max_score > 0 THEN 1 ELSE 0 END) DESC,
+                                        id DESC
+                           ) AS rn
+                    FROM audit_non_academic_reports
+                    WHERE department = 'RGU (Chanakya & CV raman block)'
+                ) d
+                WHERE a.id = d.id AND d.rn > 1;
+                """
+            )
+
+            # audit_non_academic_schedules: convert RCAS -> RGU (Chanakya & CV raman block) keeping non-empty schedule
+            cur.execute(
+                """
+                UPDATE audit_non_academic_schedules
+                SET department = 'RGU (Chanakya & CV raman block)', s_no = 3
+                WHERE TRIM(department) IN ('RCAS (Chanakya & CV raman block)', 'RGU(Chanakya & CV raman block)');
+                """
+            )
+            cur.execute(
+                """
+                DELETE FROM audit_non_academic_schedules a
+                USING (
+                    SELECT id,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY period_id, department
+                               ORDER BY (CASE WHEN COALESCE(TRIM(status), '') != '' OR COALESCE(TRIM(planned_date), '') != '' THEN 1 ELSE 0 END) DESC,
+                                        (CASE WHEN COALESCE(TRIM(status), '') != '' THEN 1 ELSE 0 END) DESC,
+                                        id DESC
+                           ) AS rn
+                    FROM audit_non_academic_schedules
+                    WHERE department = 'RGU (Chanakya & CV raman block)'
+                ) d
+                WHERE a.id = d.id AND d.rn > 1;
+                """
+            )
+
+            # Internal Audit Report: Hostel - 2 (Divas1&2) is OG; remove Hostel - 2 and Hostel - 2 (Clean 4 U)
+            cur.execute(
+                """
+                DELETE FROM audit_master_departments
+                WHERE topic = 'internal_report'
+                  AND TRIM(department) IN ('Hostel - 2', 'Hostel - 2 (Clean 4 U)', 'Hostel - 2 (Divas 1 & 2)')
+                  AND EXISTS (
+                      SELECT 1 FROM audit_master_departments m2
+                      WHERE m2.topic = 'internal_report'
+                        AND TRIM(m2.department) = 'Hostel - 2 (Divas1&2)'
+                  );
+                """
+            )
+            cur.execute(
+                """
+                UPDATE audit_master_departments
+                SET department = 'Hostel - 2 (Divas1&2)', s_no = 2
+                WHERE topic = 'internal_report' AND (s_no = 2 OR department ILIKE 'Hostel - 2%%');
+                """
+            )
+            cur.execute(
+                """
+                UPDATE audit_internal_reports
+                SET department = 'Hostel - 2 (Divas1&2)', s_no = 2
+                WHERE (s_no = 2 OR department ILIKE 'Hostel - 2%%')
+                  AND (COALESCE(total_scores, 0) > 0 OR COALESCE(TRIM(status), '') != '' OR NOT EXISTS (
+                      SELECT 1 FROM audit_internal_reports b
+                      WHERE b.period_id = audit_internal_reports.period_id
+                        AND TRIM(b.department) = 'Hostel - 2 (Divas1&2)'
+                  ));
+                """
+            )
+            cur.execute(
+                """
+                DELETE FROM audit_internal_reports
+                WHERE TRIM(department) IN ('Hostel - 2', 'Hostel - 2 (Clean 4 U)', 'Hostel - 2 (Divas 1 & 2)', 'Hostel - 2 (Divas1 & 2)', 'Hostel - 2 (Divas 1& 2)', 'Hostel - 2 (Divas 1&2)');
+                """
+            )
+            cur.execute(
+                """
+                DELETE FROM audit_internal_reports a
+                USING (
+                    SELECT id,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY period_id, department
+                               ORDER BY COALESCE(total_scores, 0) DESC,
+                                        (CASE WHEN COALESCE(TRIM(status), '') != '' THEN 1 ELSE 0 END) DESC,
+                                        id DESC
+                           ) AS rn
+                    FROM audit_internal_reports
+                    WHERE department = 'Hostel - 2 (Divas1&2)'
+                ) d
+                WHERE a.id = d.id AND d.rn > 1;
                 """
             )
 
@@ -1423,7 +1534,7 @@ def seed_audit_master_and_initial_data():
                     cur.execute("DELETE FROM audit_internal_reports WHERE period_id = 311 AND cycle_no = '12';")
                     seed_int = [
                         (1, "Hostel - 1 (Sabari Hospitality)", "Completed", 90),
-                        (2, "Hostel - 2 (Clean 4 U)", "Completed", 88),
+                        (2, "Hostel - 2 (Divas1&2)", "Completed", 88),
                         (3, "Food", "", 0),
                         (4, "Transport", "", 0),
                     ]

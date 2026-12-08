@@ -103,6 +103,9 @@ def ensure_schema_compatibility():
         "ALTER TABLE billing_periods ADD COLUMN IF NOT EXISTS module VARCHAR(50) NOT NULL DEFAULT 'food';",
         "ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS custom_metrics JSONB DEFAULT '{}'::jsonb;",
         "ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS new_admissions INT DEFAULT NULL;",
+        "ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS income_demand NUMERIC(15, 2) DEFAULT 0.00;",
+        "ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS income_paid NUMERIC(15, 2) DEFAULT 0.00;",
+        "ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS income_unpaid NUMERIC(15, 2) DEFAULT 0.00;",
         """
         INSERT INTO hostel_master_parameters (
             s_no, param_key, param_name, section, section_order,
@@ -709,7 +712,8 @@ def create_period(req: PeriodCreate):
                     tickets_received, tickets_closed, tickets_open, tat_hours, quality_issues_received,
                     quality_issues_closed, quality_issues_open, incidents_count, power_units, power_cost,
                     water_purchase_cost, normal_water_litres, normal_water_cost, drinking_water_litres,
-                    drinking_water_cost, sq_feet, approved_budget, cumulative_budget_spent
+                    drinking_water_cost, sq_feet, approved_budget, cumulative_budget_spent,
+                    income_demand, income_paid, income_unpaid
                 )
                 SELECT %s, bed_capacity_boys, bed_capacity_girls, bed_capacity_total,
                     students_boys, students_girls, students_total, staff_boys, staff_girls, staff_total,
@@ -717,7 +721,8 @@ def create_period(req: PeriodCreate):
                     tickets_received, tickets_closed, tickets_open, tat_hours, quality_issues_received,
                     quality_issues_closed, quality_issues_open, incidents_count, power_units, power_cost,
                     water_purchase_cost, normal_water_litres, normal_water_cost, drinking_water_litres,
-                    drinking_water_cost, sq_feet, approved_budget, cumulative_budget_spent
+                    drinking_water_cost, sq_feet, approved_budget, cumulative_budget_spent,
+                    income_demand, income_paid, income_unpaid
                 FROM hostel_census_entries WHERE period_id = %s
                 ON CONFLICT (period_id) DO NOTHING;
                 """, (new_period["id"], req.clone_from_period_id))
@@ -3742,6 +3747,14 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
     cum_bud = float(_clean_num(hc.get("cumulative_budget_spent"), 0.0))
     bal = app_bud - cum_bud
 
+    inc_demand = float(_clean_num(hc.get("income_demand"), 0.0))
+    inc_paid = float(_clean_num(hc.get("income_paid"), 0.0))
+    raw_inc_unpaid = hc.get("income_unpaid")
+    if raw_inc_unpaid is None or str(raw_inc_unpaid).strip() == "":
+        inc_unpaid = max(0.0, round(inc_demand - inc_paid, 2))
+    else:
+        inc_unpaid = float(_clean_num(raw_inc_unpaid, max(0.0, inc_demand - inc_paid)))
+
     nw_ltr = int(_clean_num(hc.get("normal_water_litres"), 0))
     nw_cost = float(_clean_num(hc.get("normal_water_cost"), 0.0))
     dw_ltr = int(_clean_num(hc.get("drinking_water_litres"), 0))
@@ -3794,6 +3807,7 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         power_units, power_cost, water_purchase_cost,
         maintenance_expenses, expenses_occurred,
         approved_budget, cumulative_budget_spent, balance,
+        income_demand, income_paid, income_unpaid,
         normal_water_litres, normal_water_cost,
         drinking_water_litres, drinking_water_cost,
         sq_feet, per_student_cost_month, per_student_cost_day,
@@ -3818,6 +3832,7 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         %s, %s, %s, %s,
         %s, %s, %s,
         %s, %s,
+        %s, %s, %s,
         %s, %s, %s,
         %s, %s,
         %s, %s,
@@ -3878,6 +3893,9 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         approved_budget = EXCLUDED.approved_budget,
         cumulative_budget_spent = EXCLUDED.cumulative_budget_spent,
         balance = EXCLUDED.balance,
+        income_demand = EXCLUDED.income_demand,
+        income_paid = EXCLUDED.income_paid,
+        income_unpaid = EXCLUDED.income_unpaid,
         normal_water_litres = EXCLUDED.normal_water_litres,
         normal_water_cost = EXCLUDED.normal_water_cost,
         drinking_water_litres = EXCLUDED.drinking_water_litres,
@@ -3915,6 +3933,7 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         p_units, p_cost, w_pur,
         maint_exp, exp_occ,
         app_bud, cum_bud, bal,
+        round(inc_demand, 2), round(inc_paid, 2), round(inc_unpaid, 2),
         nw_ltr, nw_cost,
         dw_ltr, dw_cost,
         sq_ft, per_st_mo, per_st_day,
@@ -4216,6 +4235,14 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
     cum_bud = float(_clean_num(hc.get("cumulative_budget_spent"), 0.0))
     bal = app_bud - cum_bud
 
+    inc_demand = float(_clean_num(hc.get("income_demand"), 0.0))
+    inc_paid = float(_clean_num(hc.get("income_paid"), 0.0))
+    raw_inc_unpaid = hc.get("income_unpaid")
+    if raw_inc_unpaid is None or str(raw_inc_unpaid).strip() == "":
+        inc_unpaid = max(0.0, round(inc_demand - inc_paid, 2))
+    else:
+        inc_unpaid = float(_clean_num(raw_inc_unpaid, max(0.0, inc_demand - inc_paid)))
+
     nw_ltr = int(_clean_num(hc.get("normal_water_litres"), 0))
     nw_cost = float(_clean_num(hc.get("normal_water_cost"), 0.0))
     dw_ltr = int(_clean_num(hc.get("drinking_water_litres"), 0))
@@ -4268,6 +4295,7 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         power_units, power_cost, water_purchase_cost,
         maintenance_expenses, expenses_occurred,
         approved_budget, cumulative_budget_spent, balance,
+        income_demand, income_paid, income_unpaid,
         normal_water_litres, normal_water_cost,
         drinking_water_litres, drinking_water_cost,
         sq_feet, per_student_cost_month, per_student_cost_day,
@@ -4292,6 +4320,7 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         %s, %s, %s, %s,
         %s, %s, %s,
         %s, %s,
+        %s, %s, %s,
         %s, %s, %s,
         %s, %s,
         %s, %s,
@@ -4352,6 +4381,9 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         approved_budget = EXCLUDED.approved_budget,
         cumulative_budget_spent = EXCLUDED.cumulative_budget_spent,
         balance = EXCLUDED.balance,
+        income_demand = EXCLUDED.income_demand,
+        income_paid = EXCLUDED.income_paid,
+        income_unpaid = EXCLUDED.income_unpaid,
         normal_water_litres = EXCLUDED.normal_water_litres,
         normal_water_cost = EXCLUDED.normal_water_cost,
         drinking_water_litres = EXCLUDED.drinking_water_litres,
@@ -4389,6 +4421,7 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         p_units, p_cost, w_pur,
         maint_exp, exp_occ,
         app_bud, cum_bud, bal,
+        round(inc_demand, 2), round(inc_paid, 2), round(inc_unpaid, 2),
         nw_ltr, nw_cost,
         dw_ltr, dw_cost,
         sq_ft, per_st_mo, per_st_day,

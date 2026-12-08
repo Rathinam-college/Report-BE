@@ -261,6 +261,9 @@ MIGRATION_STEPS = [
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
         ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS new_admissions INT DEFAULT NULL;
+        ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS income_demand NUMERIC(15, 2) DEFAULT 0.00;
+        ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS income_paid NUMERIC(15, 2) DEFAULT 0.00;
+        ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS income_unpaid NUMERIC(15, 2) DEFAULT 0.00;
         ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS vacant_college_boys INT NOT NULL DEFAULT 35;
         ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS vacant_college_girls INT NOT NULL DEFAULT 69;
         ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS vacant_sports_boys INT NOT NULL DEFAULT 0;

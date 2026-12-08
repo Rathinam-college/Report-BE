@@ -64,7 +64,12 @@ CANONICAL_HOSTEL_PARAMETERS = [
     ('', 'drinking_water_cost', 'Drinking Water Consumption Cost Hostels', 'Water & Utilities Deep Dive', 6, 46, 'cost', 'INR (₹)', None),
     ('', 'students_drinking_water', 'No of Staff + Students in Hostels', 'Water & Utilities Deep Dive', 6, 47, 'single_count', 'Occupants', 'Students + Staff'),
     ('', 'drinking_water_ltr_day', 'Drinking water Litres per student per day- Hostels', 'Water & Utilities Deep Dive', 6, 48, 'single_number', 'L/day', 'Drinking Water Ltr / Total Students / 30'),
-    ('', 'drinking_water_cost_day', 'Drinking Water cost Per student per day Hostels', 'Water & Utilities Deep Dive', 6, 49, 'cost', '₹/day', 'Drinking Water Cost / Total Students / 30')
+    ('', 'drinking_water_cost_day', 'Drinking Water cost Per student per day Hostels', 'Water & Utilities Deep Dive', 6, 49, 'cost', '₹/day', 'Drinking Water Cost / Total Students / 30'),
+
+    # Section 7: Income (Demand / Paid / Unpaid)
+    ('48', 'income_demand', 'Demand', 'Income', 7, 50, 'cost', 'INR (₹)', None),
+    ('49', 'income_paid', 'Paid', 'Income', 7, 51, 'cost', 'INR (₹)', None),
+    ('50', 'income_unpaid', 'Unpaid', 'Income', 7, 52, 'cost', 'INR (₹)', 'Demand - Paid')
 ]
 
 def ensure_and_seed_hostel_parameters():
@@ -95,9 +100,12 @@ def ensure_and_seed_hostel_parameters():
         # 2. Add s_no column if missing
         db.execute_commit("ALTER TABLE hostel_master_parameters ADD COLUMN IF NOT EXISTS s_no VARCHAR(20) DEFAULT '';")
 
-        # 3. Add custom_metrics & new_admissions to hostel_census_entries
+        # 3. Add custom_metrics & new_admissions & income columns to hostel_census_entries
         db.execute_commit("ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS custom_metrics JSONB DEFAULT '{}'::jsonb;")
         db.execute_commit("ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS new_admissions INT DEFAULT NULL;")
+        db.execute_commit("ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS income_demand NUMERIC(15, 2) DEFAULT 0.00;")
+        db.execute_commit("ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS income_paid NUMERIC(15, 2) DEFAULT 0.00;")
+        db.execute_commit("ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS income_unpaid NUMERIC(15, 2) DEFAULT 0.00;")
 
         # 4. Upsert canonical parameters (Respecting user deletions permanently)
         conn = db.get_db_connection()

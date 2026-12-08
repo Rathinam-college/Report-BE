@@ -102,6 +102,22 @@ def ensure_schema_compatibility():
         "ALTER TABLE expense_categories ADD COLUMN IF NOT EXISTS module VARCHAR(50) NOT NULL DEFAULT 'food';",
         "ALTER TABLE billing_periods ADD COLUMN IF NOT EXISTS module VARCHAR(50) NOT NULL DEFAULT 'food';",
         "ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS custom_metrics JSONB DEFAULT '{}'::jsonb;",
+        "ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS new_admissions INT DEFAULT NULL;",
+        """
+        INSERT INTO hostel_master_parameters (
+            s_no, param_key, param_name, section, section_order,
+            input_type, unit, formula, display_order, is_system, is_active
+        )
+        SELECT '', 'new_admissions', 'New Admissions', 'Occupancy & Census', 1,
+               'single_count', 'Students', NULL, 11, TRUE, TRUE
+        WHERE NOT EXISTS (
+            SELECT 1 FROM deleted_master_parameters WHERE module = 'hostel' AND param_key = 'new_admissions'
+        )
+        AND EXISTS (
+            SELECT 1 FROM information_schema.tables WHERE table_name = 'hostel_master_parameters'
+        )
+        ON CONFLICT (param_key) DO NOTHING;
+        """,
         "ALTER TABLE transport_census_entries ADD COLUMN IF NOT EXISTS custom_metrics JSONB DEFAULT '{}'::jsonb;",
         """
         CREATE TABLE IF NOT EXISTS hostel_budget_tracking (
@@ -689,7 +705,7 @@ def create_period(req: PeriodCreate):
                 INSERT INTO hostel_census_entries (
                     period_id, bed_capacity_boys, bed_capacity_girls, bed_capacity_total,
                     students_boys, students_girls, students_total, staff_boys, staff_girls, staff_total,
-                    total_occupied, vacant_total, vacant_college, occupied_pct, vacant_pct, students_vacated,
+                    total_occupied, vacant_total, vacant_college, occupied_pct, vacant_pct, new_admissions, students_vacated,
                     tickets_received, tickets_closed, tickets_open, tat_hours, quality_issues_received,
                     quality_issues_closed, quality_issues_open, incidents_count, power_units, power_cost,
                     water_purchase_cost, normal_water_litres, normal_water_cost, drinking_water_litres,
@@ -697,7 +713,7 @@ def create_period(req: PeriodCreate):
                 )
                 SELECT %s, bed_capacity_boys, bed_capacity_girls, bed_capacity_total,
                     students_boys, students_girls, students_total, staff_boys, staff_girls, staff_total,
-                    total_occupied, vacant_total, vacant_college, occupied_pct, vacant_pct, students_vacated,
+                    total_occupied, vacant_total, vacant_college, occupied_pct, vacant_pct, new_admissions, students_vacated,
                     tickets_received, tickets_closed, tickets_open, tat_hours, quality_issues_received,
                     quality_issues_closed, quality_issues_open, incidents_count, power_units, power_cost,
                     water_purchase_cost, normal_water_litres, normal_water_cost, drinking_water_litres,
@@ -3698,6 +3714,8 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
     vac_pct_g = round((vac_g / bc_g * 100), 2) if bc_g > 0 else 0.0
     vac_pct = round((vac_tot / bc_tot * 100), 2) if bc_tot > 0 else 0.0
 
+    raw_new_adm = hc.get("new_admissions")
+    new_adm = int(_clean_num(raw_new_adm, 0)) if raw_new_adm not in (None, "") else None
     st_vacated = int(_clean_num(hc.get("students_vacated"), 0))
 
     t_rec = int(_clean_num(hc.get("tickets_received"), 0))
@@ -3770,7 +3788,7 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         vacant_school_boys, vacant_school_girls, vacant_school_total,
         occupied_pct_boys, occupied_pct_girls, occupied_pct,
         vacant_pct_boys, vacant_pct_girls, vacant_pct,
-        students_vacated,
+        new_admissions, students_vacated,
         tickets_received, tickets_closed, tickets_open, total_hours_close, tat_hours,
         quality_issues_received, quality_issues_closed, quality_issues_open, incidents_count,
         power_units, power_cost, water_purchase_cost,
@@ -3795,7 +3813,7 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         %s, %s, %s,
         %s, %s, %s,
         %s, %s, %s,
-        %s,
+        %s, %s,
         %s, %s, %s, %s, %s,
         %s, %s, %s, %s,
         %s, %s, %s,
@@ -3841,6 +3859,7 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         vacant_pct_boys = EXCLUDED.vacant_pct_boys,
         vacant_pct_girls = EXCLUDED.vacant_pct_girls,
         vacant_pct = EXCLUDED.vacant_pct,
+        new_admissions = EXCLUDED.new_admissions,
         students_vacated = EXCLUDED.students_vacated,
         tickets_received = EXCLUDED.tickets_received,
         tickets_closed = EXCLUDED.tickets_closed,
@@ -3890,7 +3909,7 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         vac_sc_b, vac_sc_g, vac_sc_tot,
         occ_pct_b, occ_pct_g, occ_pct,
         vac_pct_b, vac_pct_g, vac_pct,
-        st_vacated,
+        new_adm, st_vacated,
         t_rec, t_cls, t_opn, tot_hrs, tat_hrs,
         q_rec, q_cls, q_opn, incidents,
         p_units, p_cost, w_pur,
@@ -4169,6 +4188,8 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
     vac_pct_g = round((vac_g / bc_g * 100), 2) if bc_g > 0 else 0.0
     vac_pct = round((vac_tot / bc_tot * 100), 2) if bc_tot > 0 else 0.0
 
+    raw_new_adm = hc.get("new_admissions")
+    new_adm = int(_clean_num(raw_new_adm, 0)) if raw_new_adm not in (None, "") else None
     st_vacated = int(_clean_num(hc.get("students_vacated"), 0))
 
     t_rec = int(_clean_num(hc.get("tickets_received"), 0))
@@ -4241,7 +4262,7 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         vacant_school_boys, vacant_school_girls, vacant_school_total,
         occupied_pct_boys, occupied_pct_girls, occupied_pct,
         vacant_pct_boys, vacant_pct_girls, vacant_pct,
-        students_vacated,
+        new_admissions, students_vacated,
         tickets_received, tickets_closed, tickets_open, total_hours_close, tat_hours,
         quality_issues_received, quality_issues_closed, quality_issues_open, incidents_count,
         power_units, power_cost, water_purchase_cost,
@@ -4266,7 +4287,7 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         %s, %s, %s,
         %s, %s, %s,
         %s, %s, %s,
-        %s,
+        %s, %s,
         %s, %s, %s, %s, %s,
         %s, %s, %s, %s,
         %s, %s, %s,
@@ -4312,6 +4333,7 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         vacant_pct_boys = EXCLUDED.vacant_pct_boys,
         vacant_pct_girls = EXCLUDED.vacant_pct_girls,
         vacant_pct = EXCLUDED.vacant_pct,
+        new_admissions = EXCLUDED.new_admissions,
         students_vacated = EXCLUDED.students_vacated,
         tickets_received = EXCLUDED.tickets_received,
         tickets_closed = EXCLUDED.tickets_closed,
@@ -4361,7 +4383,7 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         vac_sc_b, vac_sc_g, vac_sc_tot,
         occ_pct_b, occ_pct_g, occ_pct,
         vac_pct_b, vac_pct_g, vac_pct,
-        st_vacated,
+        new_adm, st_vacated,
         t_rec, t_cls, t_opn, tot_hrs, tat_hrs,
         q_rec, q_cls, q_opn, incidents,
         p_units, p_cost, w_pur,
@@ -6349,7 +6371,7 @@ def clone_period_data(req: ClonePeriodRequest):
                 students_boys, students_girls, students_total,
                 staff_boys, staff_girls, staff_total,
                 total_occupied, vacant_total, vacant_college,
-                occupied_pct, vacant_pct, students_vacated,
+                occupied_pct, vacant_pct, new_admissions, students_vacated,
                 tickets_received, tickets_closed, tickets_open,
                 tat_hours, quality_issues_received, quality_issues_closed, quality_issues_open, incidents_count,
                 power_units, power_cost, water_purchase_cost,
@@ -6362,7 +6384,7 @@ def clone_period_data(req: ClonePeriodRequest):
                 students_boys, students_girls, students_total,
                 staff_boys, staff_girls, staff_total,
                 total_occupied, vacant_total, vacant_college,
-                occupied_pct, vacant_pct, students_vacated,
+                occupied_pct, vacant_pct, new_admissions, students_vacated,
                 tickets_received, tickets_closed, tickets_open,
                 tat_hours, quality_issues_received, quality_issues_closed, quality_issues_open, incidents_count,
                 power_units, power_cost, water_purchase_cost,
@@ -6386,6 +6408,7 @@ def clone_period_data(req: ClonePeriodRequest):
                 vacant_college = EXCLUDED.vacant_college,
                 occupied_pct = EXCLUDED.occupied_pct,
                 vacant_pct = EXCLUDED.vacant_pct,
+                new_admissions = EXCLUDED.new_admissions,
                 students_vacated = EXCLUDED.students_vacated,
                 tickets_received = EXCLUDED.tickets_received,
                 tickets_closed = EXCLUDED.tickets_closed,

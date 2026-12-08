@@ -15,6 +15,7 @@ CANONICAL_HOSTEL_PARAMETERS = [
     ('', 'vacant_school', 'Vacant for school students', 'Occupancy & Census', 1, 8, 'boys_girls_total', 'Beds', None),
     ('', 'occupied_pct', 'Occupied %', 'Occupancy & Census', 1, 9, 'percentage', '%', '(Total Occupied / Bed Capacity) * 100'),
     ('', 'vacant_pct', 'Vacant %', 'Occupancy & Census', 1, 10, 'percentage', '%', '(Vacant / Bed Capacity) * 100'),
+    ('', 'new_admissions', 'New Admissions', 'Occupancy & Census', 1, 11, 'single_count', 'Students', None),
     ('', 'students_vacated', 'Students Vacated', 'Occupancy & Census', 1, 11, 'single_count', 'Students', None),
 
     # Section 2: Maintenance & Quality Tickets (Excel Rows 8 - 16)
@@ -94,8 +95,9 @@ def ensure_and_seed_hostel_parameters():
         # 2. Add s_no column if missing
         db.execute_commit("ALTER TABLE hostel_master_parameters ADD COLUMN IF NOT EXISTS s_no VARCHAR(20) DEFAULT '';")
 
-        # 3. Add custom_metrics to hostel_census_entries
+        # 3. Add custom_metrics & new_admissions to hostel_census_entries
         db.execute_commit("ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS custom_metrics JSONB DEFAULT '{}'::jsonb;")
+        db.execute_commit("ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS new_admissions INT DEFAULT NULL;")
 
         # 4. Upsert canonical parameters (Respecting user deletions permanently)
         conn = db.get_db_connection()

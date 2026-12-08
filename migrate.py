@@ -236,6 +236,7 @@ MIGRATION_STEPS = [
             vacant_college INT NOT NULL DEFAULT 0,
             occupied_pct NUMERIC(6, 2) NOT NULL DEFAULT 0.00,
             vacant_pct NUMERIC(6, 2) NOT NULL DEFAULT 0.00,
+            new_admissions INT DEFAULT NULL,
             students_vacated INT NOT NULL DEFAULT 0,
             tickets_received INT NOT NULL DEFAULT 0,
             tickets_closed INT NOT NULL DEFAULT 0,
@@ -259,6 +260,7 @@ MIGRATION_STEPS = [
             remarks TEXT DEFAULT '',
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
+        ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS new_admissions INT DEFAULT NULL;
         ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS vacant_college_boys INT NOT NULL DEFAULT 35;
         ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS vacant_college_girls INT NOT NULL DEFAULT 69;
         ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS vacant_sports_boys INT NOT NULL DEFAULT 0;

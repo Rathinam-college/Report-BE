@@ -1392,6 +1392,25 @@ def seed_audit_master_and_initial_data():
                         (fy_id, p_code, p_lbl, s_dt, e_dt, op_days),
                     )
 
+            # Targeted fix ONLY for duplicate no-space 'RGU(Chanakya & CV raman block)' in audit_non_academic_reports
+            cur.execute(
+                """
+                DELETE FROM audit_non_academic_reports a
+                USING audit_non_academic_reports b
+                WHERE a.period_id = b.period_id
+                  AND TRIM(a.department) = 'RGU(Chanakya & CV raman block)'
+                  AND TRIM(b.department) = 'RGU (Chanakya & CV raman block)'
+                  AND COALESCE(a.total_score, 0) <= COALESCE(b.total_score, 0);
+                """
+            )
+            cur.execute(
+                """
+                UPDATE audit_non_academic_reports
+                SET department = 'RGU (Chanakya & CV raman block)'
+                WHERE TRIM(department) = 'RGU(Chanakya & CV raman block)';
+                """
+            )
+
             # Seed Oct-26 Internal Audit Consolidated Report rows on Audit's 2026-10 period if empty or still on food period
             cur.execute(
                 "SELECT id FROM billing_periods WHERE module = 'audit' AND period_code = '2026-10' ORDER BY id LIMIT 1;"

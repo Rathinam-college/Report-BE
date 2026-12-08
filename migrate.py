@@ -1304,7 +1304,7 @@ def seed_audit_master_and_initial_data():
         with conn.cursor() as cur:
             internal_depts = [
                 (1, "Hostel - 1 (Sabari Hospitality)", "", "QMS - 9001:2015", "12"),
-                (2, "Hostel - 2 (Clean 4 U)", "", "QMS - 9001:2015", "12"),
+                (2, "Hostel - 2 (Divas 1 & 2)", "", "QMS - 9001:2015", "12"),
                 (3, "Food", "", "QMS - 9001:2015", "12"),
                 (4, "Transport", "", "QMS - 9001:2015", "12"),
             ]
@@ -1321,7 +1321,7 @@ def seed_audit_master_and_initial_data():
             na_depts = [
                 (1, "KPM", "Mrs.Akhilaa Vellalar / Mrs.Kanimozhi"),
                 (2, "RPS", "Mrs.Sankari KN / Mr. William Ebenezar"),
-                (3, "RCAS (Chanakya & CV raman block)", "Mr.Dhinakaran / Mr.Balasubramanian"),
+                (3, "RGU (Chanakya & CV raman block)", "Mr.Dhinakaran / Mr.Balasubramanian"),
                 (4, "RTC (A,B&C block)", "Mrs.K Geetha /Mr.Jayabal"),
                 (5, "PHARMACY", "Dr.Syed Shajahan /Mr.Adarvana Sampath / Mr.Balakrishnan N"),
                 (6, "PHYSIOTHERAPHY", "Dr.Syed Shajahan / Mr.Syed Abudaheer / Mrs.Umadevi"),

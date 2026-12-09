@@ -5859,8 +5859,6 @@ def get_transport_vehicles(period_id: Optional[str] = None, branch: Optional[str
                            SUM(tve.km_run) AS km_run,
                            MIN(tve.display_order) AS display_order
                     FROM transport_vehicle_entries tve
-                    JOIN billing_periods bp ON bp.id = tve.period_id
-                    WHERE bp.branch = 'all'
                     GROUP BY tve.branch, REGEXP_REPLACE(UPPER(REPLACE(TRIM(tve.vehicle_no), ' ', '')), 'AC$', '')
                     ORDER BY tve.branch, MIN(tve.display_order), MAX(tve.vehicle_no);
                     """
@@ -5887,8 +5885,7 @@ def get_transport_vehicles(period_id: Optional[str] = None, branch: Optional[str
                            SUM(tve.km_run) AS km_run,
                            MIN(tve.display_order) AS display_order
                     FROM {veh_tbl} tve
-                    JOIN billing_periods bp ON bp.id = tve.period_id
-                    WHERE bp.branch = 'all' AND LOWER(tve.branch) = LOWER(%s)
+                    WHERE LOWER(tve.branch) = LOWER(%s)
                     GROUP BY tve.branch, REGEXP_REPLACE(UPPER(REPLACE(TRIM(tve.vehicle_no), ' ', '')), 'AC$', '')
                     ORDER BY MIN(tve.display_order), MAX(tve.vehicle_no);
                     """,
@@ -5956,9 +5953,8 @@ def get_transport_vehicles(period_id: Optional[str] = None, branch: Optional[str
                 SELECT DISTINCT ON (tve.branch) tve.branch, COUNT(*) AS bus_count
                 FROM transport_vehicle_entries tve
                 JOIN billing_periods bp ON bp.id = tve.period_id
-                WHERE bp.branch = 'all'
-                GROUP BY tve.branch, tve.period_id, bp.period_code
-                ORDER BY tve.branch, bp.period_code DESC, tve.period_id DESC;
+                GROUP BY tve.branch, tve.period_id, bp.start_date, bp.period_code
+                ORDER BY tve.branch, bp.start_date DESC, bp.period_code DESC, tve.period_id DESC;
                 """
             )
             latest_counts = {r["branch"]: int(r["bus_count"] or 0) for r in latest_counts_rows}
@@ -6006,13 +6002,13 @@ def get_transport_vehicles(period_id: Optional[str] = None, branch: Optional[str
             if check_veh:
                 has_entries = True
             else:
-                # If numeric_period_id is from another module (e.g. 311 for Oct'26), find matching transport period
+                # If numeric_period_id is from another module (e.g. Food period), find matching transport period
                 p_info = db.execute_query(
-                    "SELECT period_label FROM billing_periods WHERE id = %s;",
+                    "SELECT period_label, module FROM billing_periods WHERE id = %s;",
                     (numeric_period_id,),
                     fetch_all=False
                 )
-                if p_info and p_info.get("period_label"):
+                if p_info and p_info.get("module") != "transport" and p_info.get("period_label"):
                     target_lbl = p_info["period_label"]
                     matching_p = db.execute_query(
                         """
@@ -6029,14 +6025,14 @@ def get_transport_vehicles(period_id: Optional[str] = None, branch: Optional[str
                         numeric_period_id = matching_p["id"]
                         has_entries = True
 
-        # Fallback: Pick the latest transport period with vehicle entries AND diesel > 0
-        if not has_entries:
+        # Only default to latest period with vehicle data when NO explicit period_id was requested
+        if numeric_period_id is None:
             latest_with_data = db.execute_query(
                 """
                 SELECT bp.id 
                 FROM billing_periods bp
                 JOIN transport_vehicle_entries tve ON tve.period_id = bp.id
-                WHERE (LOWER(%s) = 'all' OR LOWER(tve.branch) = LOWER(%s)) AND tve.diesel_litres > 0
+                WHERE (LOWER(%s) = 'all' OR LOWER(tve.branch) = LOWER(%s))
                 GROUP BY bp.id, bp.start_date
                 ORDER BY bp.start_date DESC
                 LIMIT 1;
@@ -6046,8 +6042,6 @@ def get_transport_vehicles(period_id: Optional[str] = None, branch: Optional[str
             )
             if latest_with_data:
                 numeric_period_id = latest_with_data["id"]
-            else:
-                numeric_period_id = 1026
 
         if b_filter == "all":
             rows = db.execute_query(

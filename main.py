@@ -17,12 +17,14 @@ import database as db
 import system_manager
 import formula_engine as fe
 import migrate
+import presentation_service
 
 app = FastAPI(
     title="Rathinam Report & Analytics API",
     description="Backend API for Food, Hostel & Transport Operations Management System",
     version="1.4.0"
 )
+app.include_router(presentation_service.router)
 
 # Enable CORS for Vite frontend
 app.add_middleware(
@@ -360,6 +362,10 @@ def ensure_schema_compatibility():
             db.execute_commit(stmt)
         except Exception as e:
             print(f"[SchemaCompat] Notice: {e}")
+    try:
+        presentation_service.ensure_presentation_tables()
+    except Exception as e:
+        print(f"[SchemaCompat] Presentation tables notice: {e}")
 
 @app.on_event("startup")
 def startup_event():

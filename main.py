@@ -1962,6 +1962,25 @@ def get_matrix(module: str = "food", branch: Optional[str] = None):
                     for ck, cv in c_metrics.items():
                         if ck not in conv:
                             conv[ck] = cv
+                sc_db = int(_clean_num(conv.get("students_count"), 0))
+                sc_inc = int(_clean_num(conv.get("students_count_income"), 0))
+                sc_fee = int(_clean_num(conv.get("students_count_fee"), 0))
+                resolved_sc = sc_inc if sc_inc > 0 else (sc_fee if sc_fee > 0 else sc_db)
+                if resolved_sc > 0:
+                    if sc_db == 0 or (sc_inc > 0 and sc_db != sc_inc):
+                        conv["students_count"] = resolved_sc
+                    if "students_count_income" not in conv or sc_inc == 0:
+                        conv["students_count_income"] = conv["students_count"]
+                    if "students_count_fee" not in conv or sc_fee == 0:
+                        conv["students_count_fee"] = conv["students_count"]
+                sf_db = int(_clean_num(conv.get("staff_count"), 0))
+                sf_inc = int(_clean_num(conv.get("staff_count_income"), 0))
+                resolved_sf = sf_inc if sf_inc > 0 else sf_db
+                if resolved_sf > 0:
+                    if sf_db == 0 or (sf_inc > 0 and sf_db != sf_inc):
+                        conv["staff_count"] = resolved_sf
+                    if "staff_count_income" not in conv or sf_inc == 0:
+                        conv["staff_count_income"] = conv["staff_count"]
                 transport_census_by_branch.setdefault(b, {})[p_str] = conv
 
             if module == "transport" and branch and branch != "all" and branch in transport_census_by_branch:
@@ -3971,10 +3990,34 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
             return existing[key]
         return fallback
 
+    tc_cm = tc.get("custom_metrics") if isinstance(tc.get("custom_metrics"), dict) else {}
+
+    def _tc_val(*keys):
+        for k in keys:
+            if k in tc and tc[k] is not None and str(tc[k]).strip() != "":
+                return tc[k]
+        for k in keys:
+            if k in tc_cm and tc_cm[k] is not None and str(tc_cm[k]).strip() != "":
+                return tc_cm[k]
+        return None
+
     vehicles_count = str(get_f("vehicles_count", "18+1"))
-    passengers_count = int(_clean_num(get_f("passengers_count", 447)))
-    students_count = int(_clean_num(get_f("students_count", 412)))
-    staff_count = int(_clean_num(get_f("staff_count", 35)))
+    raw_sc = _tc_val("students_count_income", "students_count_fee", "students_count")
+    existing_sc = int(_clean_num(existing.get("students_count"), 0))
+    students_count = int(_clean_num(raw_sc, 0)) if raw_sc is not None else existing_sc
+    raw_sf = _tc_val("staff_count_income", "staff_count")
+    existing_sf = int(_clean_num(existing.get("staff_count"), 0))
+    staff_count = int(_clean_num(raw_sf, 0)) if raw_sf is not None else existing_sf
+    raw_pass = tc.get("passengers_count") if ("passengers_count" in tc and tc["passengers_count"] not in (None, "")) else None
+    existing_pass = int(_clean_num(existing.get("passengers_count"), 0))
+    if raw_pass is not None:
+        passengers_count = int(_clean_num(raw_pass, 0))
+        if (raw_sc is not None or raw_sf is not None) and passengers_count == existing_pass and (students_count + staff_count) != passengers_count and ((students_count + staff_count) > 0 or existing_pass == (existing_sc + existing_sf)):
+            passengers_count = students_count + staff_count
+    elif (raw_sc is not None or raw_sf is not None) and ((students_count + staff_count) > 0 or existing_pass == (existing_sc + existing_sf)):
+        passengers_count = students_count + staff_count
+    else:
+        passengers_count = existing_pass if existing_pass > 0 else (students_count + staff_count)
 
     approved_kms = float(_clean_num(get_f("approved_kms", 26691.0)))
     actual_kms = float(_clean_num(get_f("actual_kms", 25777.0)))
@@ -4034,7 +4077,7 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
     statutory_compliance = int(_clean_num(get_f("statutory_compliance", 1)))
     incidents_count = int(_clean_num(get_f("incidents_count", 1)))
 
-    per_student_cost_expenses = round(total_expenses / passengers_count, 2) if passengers_count > 0 else 0.0
+    per_student_cost_expenses = round(total_expenses / students_count, 2) if students_count > 0 else (round(total_expenses / passengers_count, 2) if passengers_count > 0 else 0.0)
     per_student_fee_year = round(fee_demand / students_count, 2) if students_count > 0 else 0.0
     demand_per_km_day = round(fee_demand / (actual_kms * 30), 2) if actual_kms > 0 else 0.0
     km_per_veh_day = round(actual_kms / (19.0 * 30.0), 2)
@@ -4054,9 +4097,22 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
     custom_metrics_dict = dict(existing_custom)
     if isinstance(tc.get("custom_metrics"), dict):
         custom_metrics_dict.update(tc["custom_metrics"])
+    transport_cm_keys = (
+        "students_count_income", "students_count_fee", "staff_count_income",
+        "demand_fee", "fee_discount", "paid_fee", "unpaid_fee",
+        "bus_income_received", "bus_income_receivables", "bus_income_total",
+        "income_vs_expenses", "fleet_students_capacity", "fleet_students_count",
+        "staff_count_transport", "total_passengers",
+        "toll_charges", "fc_expenses", "permits_expenses", "other_expenses", "spare_parts", "body_works"
+    )
     for k, v in tc.items():
-        if isinstance(k, str) and (k.startswith("remark_") or k.startswith("param_") or k.startswith("custom_")):
+        if isinstance(k, str) and (k.startswith("remark_") or k.startswith("param_") or k.startswith("custom_") or k in transport_cm_keys):
             custom_metrics_dict[k] = v
+    if students_count > 0 or raw_sc is not None or "students_count_income" in custom_metrics_dict or "students_count_fee" in custom_metrics_dict:
+        custom_metrics_dict["students_count_income"] = str(students_count)
+        custom_metrics_dict["students_count_fee"] = str(students_count)
+    if staff_count > 0 or raw_sf is not None or "staff_count_income" in custom_metrics_dict:
+        custom_metrics_dict["staff_count_income"] = str(staff_count)
     custom_metrics_json = json.dumps(custom_metrics_dict)
 
     tc_sql = """
@@ -4459,10 +4515,34 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
             return existing[key]
         return fallback
 
+    tc_cm = tc.get("custom_metrics") if isinstance(tc.get("custom_metrics"), dict) else {}
+
+    def _tc_val(*keys):
+        for k in keys:
+            if k in tc and tc[k] is not None and str(tc[k]).strip() != "":
+                return tc[k]
+        for k in keys:
+            if k in tc_cm and tc_cm[k] is not None and str(tc_cm[k]).strip() != "":
+                return tc_cm[k]
+        return None
+
     vehicles_count = str(get_f("vehicles_count", "18+1"))
-    passengers_count = int(_clean_num(get_f("passengers_count", 447)))
-    students_count = int(_clean_num(get_f("students_count", 412)))
-    staff_count = int(_clean_num(get_f("staff_count", 35)))
+    raw_sc = _tc_val("students_count_income", "students_count_fee", "students_count")
+    existing_sc = int(_clean_num(existing.get("students_count"), 0))
+    students_count = int(_clean_num(raw_sc, 0)) if raw_sc is not None else existing_sc
+    raw_sf = _tc_val("staff_count_income", "staff_count")
+    existing_sf = int(_clean_num(existing.get("staff_count"), 0))
+    staff_count = int(_clean_num(raw_sf, 0)) if raw_sf is not None else existing_sf
+    raw_pass = tc.get("passengers_count") if ("passengers_count" in tc and tc["passengers_count"] not in (None, "")) else None
+    existing_pass = int(_clean_num(existing.get("passengers_count"), 0))
+    if raw_pass is not None:
+        passengers_count = int(_clean_num(raw_pass, 0))
+        if (raw_sc is not None or raw_sf is not None) and passengers_count == existing_pass and (students_count + staff_count) != passengers_count and ((students_count + staff_count) > 0 or existing_pass == (existing_sc + existing_sf)):
+            passengers_count = students_count + staff_count
+    elif (raw_sc is not None or raw_sf is not None) and ((students_count + staff_count) > 0 or existing_pass == (existing_sc + existing_sf)):
+        passengers_count = students_count + staff_count
+    else:
+        passengers_count = existing_pass if existing_pass > 0 else (students_count + staff_count)
 
     approved_kms = float(_clean_num(get_f("approved_kms", 26691.0)))
     actual_kms = float(_clean_num(get_f("actual_kms", 25777.0)))
@@ -4522,7 +4602,7 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
     statutory_compliance = int(_clean_num(get_f("statutory_compliance", 1)))
     incidents_count = int(_clean_num(get_f("incidents_count", 1)))
 
-    per_student_cost_expenses = round(total_expenses / passengers_count, 2) if passengers_count > 0 else 0.0
+    per_student_cost_expenses = round(total_expenses / students_count, 2) if students_count > 0 else (round(total_expenses / passengers_count, 2) if passengers_count > 0 else 0.0)
     per_student_fee_year = round(fee_demand / students_count, 2) if students_count > 0 else 0.0
     demand_per_km_day = round(fee_demand / (actual_kms * 30), 2) if actual_kms > 0 else 0.0
     km_per_veh_day = round(actual_kms / (19.0 * 30.0), 2)
@@ -4542,9 +4622,22 @@ def compute_and_upsert_transport_census(cur, period_id: int, tc: Dict[str, Any],
     custom_metrics_dict = dict(existing_custom)
     if isinstance(tc.get("custom_metrics"), dict):
         custom_metrics_dict.update(tc["custom_metrics"])
+    transport_cm_keys = (
+        "students_count_income", "students_count_fee", "staff_count_income",
+        "demand_fee", "fee_discount", "paid_fee", "unpaid_fee",
+        "bus_income_received", "bus_income_receivables", "bus_income_total",
+        "income_vs_expenses", "fleet_students_capacity", "fleet_students_count",
+        "staff_count_transport", "total_passengers",
+        "toll_charges", "fc_expenses", "permits_expenses", "other_expenses", "spare_parts", "body_works"
+    )
     for k, v in tc.items():
-        if isinstance(k, str) and (k.startswith("remark_") or k.startswith("param_") or k.startswith("custom_")):
+        if isinstance(k, str) and (k.startswith("remark_") or k.startswith("param_") or k.startswith("custom_") or k in transport_cm_keys):
             custom_metrics_dict[k] = v
+    if students_count > 0 or raw_sc is not None or "students_count_income" in custom_metrics_dict or "students_count_fee" in custom_metrics_dict:
+        custom_metrics_dict["students_count_income"] = str(students_count)
+        custom_metrics_dict["students_count_fee"] = str(students_count)
+    if staff_count > 0 or raw_sf is not None or "staff_count_income" in custom_metrics_dict:
+        custom_metrics_dict["staff_count_income"] = str(staff_count)
     custom_metrics_json = json.dumps(custom_metrics_dict)
 
     tc_sql = """

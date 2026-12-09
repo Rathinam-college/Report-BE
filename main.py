@@ -2154,6 +2154,8 @@ def get_matrix(module: str = "food", branch: Optional[str] = None):
                     transport_branch_budgets[b]["lineItems"].append(item)
                     if item["isTotal"]:
                         transport_branch_budgets[b]["sanctioned"] = item["amount"]
+                    elif "emi" in str(item["param"] or "").lower():
+                        transport_branch_budgets[b]["emiSanctioned"] = transport_branch_budgets[b].get("emiSanctioned", 0.0) + item["amount"]
             except Exception as tbe:
                 print(f"[Transport Budget Matrix Query Notice] {tbe}")
 
@@ -5312,6 +5314,8 @@ def get_transport_budget_tracking(branch: Optional[str] = None):
             budgets[b]["lineItems"].append(item)
             if item["isTotal"]:
                 budgets[b]["sanctioned"] = item["amount"]
+            elif "emi" in str(item["param"] or "").lower():
+                budgets[b]["emiSanctioned"] = budgets[b].get("emiSanctioned", 0.0) + item["amount"]
                 
         return {
             "status": "success",
@@ -5346,10 +5350,20 @@ def update_transport_budget_tracking(req: Dict[str, Any]):
                         items = []
                     if not items:
                         continue
-                    c_total = sum(float(_clean_num(it.get("amount", 0.0))) for it in items if not (it.get("isTotal") or it.get("is_total")))
+                    persisted_items = [
+                        it for it in items
+                        if str(it.get("param") or it.get("param_name") or "").strip().lower() != "total emi"
+                        and not (it.get("isEmiTotal") or it.get("is_emi_total"))
+                    ]
+                    c_total = sum(
+                        float(_clean_num(it.get("amount", 0.0)))
+                        for it in persisted_items
+                        if not (it.get("isTotal") or it.get("is_total"))
+                        and "emi" not in str(it.get("param") or it.get("param_name") or "").lower()
+                    )
                     
                     # Update consolidated table
-                    for it in items:
+                    for it in persisted_items:
                         p_name = it.get("param") or it.get("param_name")
                         is_tot = bool(it.get("isTotal") or it.get("is_total"))
                         is_blk = False if str(p_name or "").strip().upper() == "EMI" else bool(it.get("isBlank") or it.get("is_blank"))
@@ -5373,7 +5387,7 @@ def update_transport_budget_tracking(req: Dict[str, Any]):
                     # Update dedicated per-fleet table
                     ded_tbl = f"transport_budget_{b_name.lower()}"
                     try:
-                        for it in items:
+                        for it in persisted_items:
                             p_name = it.get("param") or it.get("param_name")
                             is_tot = bool(it.get("isTotal") or it.get("is_total"))
                             is_blk = False if str(p_name or "").strip().upper() == "EMI" else bool(it.get("isBlank") or it.get("is_blank"))
@@ -5422,16 +5436,24 @@ def update_transport_budget_tracking(req: Dict[str, Any]):
             if not line_items:
                 raise HTTPException(status_code=400, detail="lineItems list is required")
                 
-            # 1. Calculate new total from non-total items
+            persisted_line_items = [
+                item for item in line_items
+                if str(item.get("param") or item.get("param_name") or "").strip().lower() != "total emi"
+                and not (item.get("isEmiTotal") or item.get("is_emi_total"))
+            ]
+
+            # 1. Calculate new non-EMI Total Expenses (EMI stays separate from operational expenses)
             computed_total = 0.0
-            for item in line_items:
+            for item in persisted_line_items:
+                p_name = item.get("param") or item.get("param_name")
                 is_total = bool(item.get("isTotal") or item.get("is_total"))
-                if not is_total:
+                is_emi = not is_total and "emi" in str(p_name or "").lower()
+                if not is_total and not is_emi:
                     amt = float(_clean_num(item.get("amount", 0.0)))
                     computed_total += amt
             
             # 2. Update each line item in consolidated transport_budget_tracking
-            for item in line_items:
+            for item in persisted_line_items:
                 p_name = item.get("param") or item.get("param_name")
                 is_total = bool(item.get("isTotal") or item.get("is_total"))
                 is_blank = False if str(p_name or "").strip().upper() == "EMI" else bool(item.get("isBlank") or item.get("is_blank"))
@@ -5461,7 +5483,7 @@ def update_transport_budget_tracking(req: Dict[str, Any]):
             # 2b. Update dedicated per-fleet table: transport_budget_<branch>
             dedicated_tbl = f"transport_budget_{branch.lower()}"
             try:
-                for item in line_items:
+                for item in persisted_line_items:
                     p_name = item.get("param") or item.get("param_name")
                     is_total = bool(item.get("isTotal") or item.get("is_total"))
                     is_blank = False if str(p_name or "").strip().upper() == "EMI" else bool(item.get("isBlank") or item.get("is_blank"))
@@ -5527,26 +5549,39 @@ def get_dedicated_branch_budget_table(branch_name: str):
         rows = db.execute_query(f"SELECT * FROM {table_name} ORDER BY display_order ASC;")
         items = []
         sanctioned_total = 0.0
+        emi_sanctioned = 0.0
         for r in rows:
+            p_name = str(r.get("param_name") or "").strip()
+            p_low = p_name.lower()
+            if p_low == "total emi":
+                continue
+            is_emi = "emi" in p_low and not bool(r.get("is_total"))
             it = {
                 "id": r.get("id"),
-                "param": r.get("param_name"),
+                "param": p_name,
                 "amount": float(r.get("sanctioned_amount") or 0.0),
                 "order": r.get("display_order"),
                 "color": r.get("color"),
                 "bg": r.get("bg"),
                 "isTotal": bool(r.get("is_total")),
-                "isBlank": bool(r.get("is_blank"))
+                "isBlank": False if is_emi else bool(r.get("is_blank"))
             }
             items.append(it)
+            if is_emi:
+                emi_sanctioned += it["amount"]
+            elif not it["isTotal"]:
+                sanctioned_total += it["amount"]
+
+        for it in items:
             if it["isTotal"]:
-                sanctioned_total = it["amount"]
-                
+                it["amount"] = sanctioned_total
+
         return {
             "status": "success",
             "branch": branch_name,
             "table_name": table_name,
             "sanctioned": sanctioned_total,
+            "emiSanctioned": emi_sanctioned,
             "lineItems": items
         }
     except Exception as e:

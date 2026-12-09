@@ -1895,6 +1895,27 @@ def sync_all_transport_fleet_tables():
                     (fk,),
                 )
 
+                # Ensure every fleet (including University and Common) has a separate EMI row
+                cur.execute(
+                    """
+                    INSERT INTO transport_budget_tracking (
+                        branch, param_name, sanctioned_amount, display_order, color, bg, is_total, is_blank, updated_at
+                    ) VALUES (%s, 'EMI', 0.0, 10, '#64748b', '#f8fafc', FALSE, FALSE, CURRENT_TIMESTAMP)
+                    ON CONFLICT (branch, param_name) DO UPDATE SET
+                        is_blank = FALSE;
+                    """,
+                    (b_name,),
+                )
+                cur.execute(
+                    f"""
+                    INSERT INTO transport_budget_{fk} (
+                        param_name, sanctioned_amount, display_order, color, bg, is_total, is_blank, updated_at
+                    ) VALUES ('EMI', 0.0, 10, '#64748b', '#f8fafc', FALSE, FALSE, CURRENT_TIMESTAMP)
+                    ON CONFLICT (param_name) DO UPDATE SET
+                        is_blank = FALSE;
+                    """
+                )
+
                 cur.execute(f"SELECT COUNT(*) FROM transport_census_{fk};")
                 c_cnt = cur.fetchone()[0]
                 cur.execute(f"SELECT COUNT(*) FROM transport_vehicles_{fk};")

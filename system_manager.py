@@ -6,6 +6,20 @@ from decimal import Decimal
 from datetime import datetime, date
 import database as db
 
+def _sql_quote(val: str) -> str:
+    """Quotes a Python string safely for PostgreSQL SQL dumps (handles multiline strings & NUL bytes)."""
+    s = val.replace("\x00", "")
+    if "\n" in s or "\r" in s:
+        escaped = (
+            s.replace("\\", "\\\\")
+            .replace("'", "''")
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
+        )
+        return f"E'{escaped}'"
+    return "'" + s.replace("'", "''") + "'"
+
+
 def generate_sql_dump() -> str:
     """Generates a complete PostgreSQL database backup dump as SQL statements."""
     dump_lines = [
@@ -89,13 +103,11 @@ def generate_sql_dump() -> str:
                     elif isinstance(val, (int, float, Decimal)):
                         vals.append(str(val))
                     elif isinstance(val, (dict, list)):
-                        cleaned = json.dumps(val, default=str).replace("'", "''")
-                        vals.append(f"'{cleaned}'")
+                        vals.append(_sql_quote(json.dumps(val, default=str)))
                     elif isinstance(val, (datetime, date)):
                         vals.append(f"'{val.isoformat()}'")
                     else:
-                        cleaned = str(val).replace("'", "''")
-                        vals.append(f"'{cleaned}'")
+                        vals.append(_sql_quote(str(val)))
                 vals_str = ", ".join(vals)
                 dump_lines.append(f"INSERT INTO {table} ({cols_str}) VALUES ({vals_str}) ON CONFLICT DO NOTHING;")
             dump_lines.append("")
@@ -122,54 +134,239 @@ def _sanitize_legacy_python_json_in_sql(sql_text: str) -> str:
     """
     Converts legacy backup SQL literals that serialized Python dicts/lists via str(val)
     (e.g. '{''key'': ''value''}') into valid JSON strings ('{"key": "value"}').
+    Uses an O(n) character scanner instead of regex to handle large or multiline values safely.
     """
-    def _fix_literal(match):
-        raw_inner = match.group(1)
+    def _fix_literal(raw_inner: str, original_literal: str) -> str:
         unescaped = raw_inner.replace("''", "'")
         stripped = unescaped.lstrip()
         if not stripped.startswith(("{", "[")):
-            return match.group(0)
-        # If it already parses as valid JSON, leave it alone
+            return original_literal
         try:
             json.loads(unescaped)
-            return match.group(0)
+            return original_literal
         except Exception:
             pass
-        # Try parsing as Python dict/list literal
         try:
-            parsed = ast.literal_eval(unescaped)
+            try:
+                parsed = ast.literal_eval(unescaped)
+            except Exception:
+                parsed = ast.literal_eval(unescaped.replace("\r", "\\r").replace("\n", "\\n"))
             if isinstance(parsed, (dict, list)):
-                valid_json = json.dumps(parsed, default=str).replace("'", "''")
-                return f"'{valid_json}'"
+                return _sql_quote(json.dumps(parsed, default=str))
         except Exception:
             pass
-        return match.group(0)
+        return original_literal
 
-    # Match any SQL single-quoted string literal (handling '' escapes properly)
-    pattern = re.compile(r"'((?:[^']|'')*)'")
-    return pattern.sub(_fix_literal, sql_text)
+    out = []
+    i = 0
+    n = len(sql_text)
+    while i < n:
+        ch = sql_text[i]
+        # Skip -- line comments outside quotes
+        if ch == "-" and i + 1 < n and sql_text[i + 1] == "-":
+            end = sql_text.find("\n", i)
+            if end == -1:
+                out.append(sql_text[i:])
+                break
+            out.append(sql_text[i:end + 1])
+            i = end + 1
+            continue
+        # Skip /* ... */ block comments outside quotes
+        if ch == "/" and i + 1 < n and sql_text[i + 1] == "*":
+            end = sql_text.find("*/", i + 2)
+            if end == -1:
+                out.append(sql_text[i:])
+                break
+            out.append(sql_text[i:end + 2])
+            i = end + 2
+            continue
+        # Preserve double-quoted identifiers
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if sql_text[j] == '"':
+                    if j + 1 < n and sql_text[j + 1] == '"':
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            out.append(sql_text[i:j])
+            i = j
+            continue
+        # Preserve E'...' / e'...' backslash-escaped strings
+        if ch in ("E", "e") and i + 1 < n and sql_text[i + 1] == "'" and (i == 0 or not (sql_text[i - 1].isalnum() or sql_text[i - 1] == "_")):
+            j = i + 2
+            while j < n:
+                c = sql_text[j]
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == "'":
+                    if j + 1 < n and sql_text[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            out.append(sql_text[i:j])
+            i = j
+            continue
+        # Handle standard '...' string literals
+        if ch == "'":
+            j = i + 1
+            while j < n:
+                if sql_text[j] == "'":
+                    if j + 1 < n and sql_text[j + 1] == "'":
+                        j += 2
+                        continue
+                    break
+                j += 1
+            if j < n and sql_text[j] == "'":
+                raw_inner = sql_text[i + 1:j]
+                orig = sql_text[i:j + 1]
+                out.append(_fix_literal(raw_inner, orig))
+                i = j + 1
+            else:
+                out.append(sql_text[i:])
+                break
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _split_sql_statements(sql_text: str) -> list:
+    """Splits a SQL script into complete statements on top-level ';' outside quotes/comments."""
+    stmts = []
+    buf = []
+    i = 0
+    n = len(sql_text)
+    dollar_re = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
+
+    while i < n:
+        ch = sql_text[i]
+        # Line comment '-- ...' outside quotes
+        if ch == "-" and i + 1 < n and sql_text[i + 1] == "-":
+            end = sql_text.find("\n", i)
+            if end == -1:
+                break
+            i = end + 1
+            continue
+        # Block comment '/* ... */' outside quotes
+        if ch == "/" and i + 1 < n and sql_text[i + 1] == "*":
+            end = sql_text.find("*/", i + 2)
+            if end == -1:
+                break
+            i = end + 2
+            continue
+        # Dollar-quoted block '$tag$...$tag$'
+        if ch == "$":
+            dm = dollar_re.match(sql_text, i)
+            if dm:
+                tag = dm.group(0)
+                end = sql_text.find(tag, i + len(tag))
+                if end == -1:
+                    buf.append(sql_text[i:])
+                    break
+                buf.append(sql_text[i:end + len(tag)])
+                i = end + len(tag)
+                continue
+        # Double-quoted identifier
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if sql_text[j] == '"':
+                    if j + 1 < n and sql_text[j + 1] == '"':
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            buf.append(sql_text[i:j])
+            i = j
+            continue
+        # E'...' / e'...' string literal
+        if ch in ("E", "e") and i + 1 < n and sql_text[i + 1] == "'" and (i == 0 or not (sql_text[i - 1].isalnum() or sql_text[i - 1] == "_")):
+            j = i + 2
+            while j < n:
+                c = sql_text[j]
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == "'":
+                    if j + 1 < n and sql_text[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            buf.append(sql_text[i:j])
+            i = j
+            continue
+        # Standard '...' string literal (multiline-safe)
+        if ch == "'":
+            j = i + 1
+            while j < n:
+                if sql_text[j] == "'":
+                    if j + 1 < n and sql_text[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            buf.append(sql_text[i:j])
+            i = j
+            continue
+        if ch == ";":
+            stmt = "".join(buf).strip()
+            if stmt:
+                stmts.append(stmt)
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+
+    trailing = "".join(buf).strip()
+    if trailing:
+        stmts.append(trailing)
+    return stmts
 
 
 def _split_sql_values(vals_str: str) -> list:
-    """Splits a SQL VALUES(...) argument list respecting single-quoted strings and '' escapes."""
+    """Splits a SQL VALUES(...) argument list respecting single-quoted strings, '' escapes, and E'...' escapes."""
     items = []
     buf = []
     in_quote = False
+    is_escape_str = False
     i = 0
     n = len(vals_str)
     while i < n:
         ch = vals_str[i]
         if in_quote:
+            if is_escape_str and ch == "\\" and i + 1 < n:
+                buf.append(vals_str[i:i + 2])
+                i += 2
+                continue
             if ch == "'" and i + 1 < n and vals_str[i + 1] == "'":
                 buf.append("''")
                 i += 2
                 continue
-            elif ch == "'":
+            if ch == "'":
                 in_quote = False
+                is_escape_str = False
             buf.append(ch)
         else:
-            if ch == "'":
+            if ch in ("E", "e") and i + 1 < n and vals_str[i + 1] == "'" and not "".join(buf).strip():
                 in_quote = True
+                is_escape_str = True
+                buf.append(ch + "'")
+                i += 2
+                continue
+            elif ch == "'":
+                in_quote = True
+                is_escape_str = False
                 buf.append(ch)
             elif ch == ",":
                 items.append("".join(buf).strip())
@@ -187,9 +384,84 @@ def _split_sql_values(vals_str: str) -> list:
 def _unquote_sql(val: str):
     if val.upper() == "NULL":
         return None
+    if (val.startswith("E'") or val.startswith("e'")) and val.endswith("'") and len(val) >= 3:
+        inner = val[2:-1]
+        out = []
+        i = 0
+        n = len(inner)
+        esc_map = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", "'": "'", '"': '"'}
+        while i < n:
+            c = inner[i]
+            if c == "\\" and i + 1 < n:
+                nxt = inner[i + 1]
+                out.append(esc_map.get(nxt, nxt))
+                i += 2
+                continue
+            if c == "'" and i + 1 < n and inner[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            out.append(c)
+            i += 1
+        return "".join(out)
     if val.startswith("'") and val.endswith("'") and len(val) >= 2:
         return val[1:-1].replace("''", "'")
     return val
+
+
+def _parse_insert_statement(stmt: str):
+    """Deterministically parses INSERT INTO [schema.]table (cols) VALUES (vals) [ON CONFLICT ...]."""
+    prefix_re = re.compile(
+        r"^INSERT\s+INTO\s+(?:[a-zA-Z0-9_]+\.)?\"?([a-zA-Z0-9_]+)\"?\s*\(([^)]+)\)\s*VALUES\s*\(",
+        re.IGNORECASE | re.DOTALL
+    )
+    m = prefix_re.match(stmt)
+    if not m:
+        return None
+    table = m.group(1).lower()
+    cols_raw = m.group(2)
+    i = m.end()
+    n = len(stmt)
+    depth = 1
+    in_quote = False
+    is_escape_str = False
+    val_start = i
+    val_end = -1
+    while i < n:
+        ch = stmt[i]
+        if in_quote:
+            if is_escape_str and ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'" and i + 1 < n and stmt[i + 1] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_quote = False
+                is_escape_str = False
+        else:
+            if ch in ("E", "e") and i + 1 < n and stmt[i + 1] == "'" and (i == 0 or not (stmt[i - 1].isalnum() or stmt[i - 1] == "_")):
+                in_quote = True
+                is_escape_str = True
+                i += 2
+                continue
+            elif ch == "'":
+                in_quote = True
+                is_escape_str = False
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    val_end = i
+                    i += 1
+                    break
+        i += 1
+    if val_end == -1:
+        return None
+    vals_raw = stmt[val_start:val_end]
+    tail = stmt[i:].strip().rstrip(";").strip()
+    return table, cols_raw, vals_raw, tail
 
 
 def _remap_and_execute_sql_dump(sql_text: str, cur) -> None:
@@ -198,11 +470,6 @@ def _remap_and_execute_sql_dump(sql_text: str, cur) -> None:
     cost_heads) when the target database already has matching natural keys under different IDs,
     preventing foreign-key violations such as monthly_expense_entries_period_id_fkey.
     """
-    insert_re = re.compile(
-        r"^INSERT\s+INTO\s+\"?([a-zA-Z0-9_]+)\"?\s*\(([^)]+)\)\s*VALUES\s*\((.*)\)\s*(ON\s+CONFLICT.*)?;?\s*$",
-        re.IGNORECASE
-    )
-
     cat_id_map = {}
     period_id_map = {}
     cost_head_id_map = {}
@@ -217,24 +484,24 @@ def _remap_and_execute_sql_dump(sql_text: str, cur) -> None:
             generated_cols_cache[tbl] = {r[0] for r in cur.fetchall()}
         return generated_cols_cache[tbl]
 
-    for raw_line in sql_text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("--"):
+    for stmt in _split_sql_statements(sql_text):
+        line = stmt.strip()
+        if not line:
             continue
         upper = line.upper()
-        if upper in ("BEGIN;", "COMMIT;"):
+        if upper in ("BEGIN", "COMMIT"):
             continue
 
-        m = insert_re.match(line)
-        if not m:
-            cur.execute(line)
+        parsed = _parse_insert_statement(line)
+        if not parsed:
+            cur.execute(line + ";")
             continue
 
-        table = m.group(1).lower()
-        cols = [c.strip().strip('"') for c in m.group(2).split(",")]
-        vals = _split_sql_values(m.group(3))
+        table, cols_raw, vals_raw, conflict_tail = parsed
+        cols = [c.strip().strip('"') for c in cols_raw.split(",")]
+        vals = _split_sql_values(vals_raw)
         if len(cols) != len(vals):
-            cur.execute(line)
+            cur.execute(line + ";")
             continue
 
         col_idx = {c: idx for idx, c in enumerate(cols)}
@@ -351,7 +618,7 @@ def _remap_and_execute_sql_dump(sql_text: str, cur) -> None:
 
         cols_sql = ", ".join([f'"{c}"' for c in cols])
         vals_sql = ", ".join(vals)
-        conflict_clause = m.group(4) or "ON CONFLICT DO NOTHING"
+        conflict_clause = conflict_tail or "ON CONFLICT DO NOTHING"
         cur.execute(f"INSERT INTO {table} ({cols_sql}) VALUES ({vals_sql}) {conflict_clause};")
 
 

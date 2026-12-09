@@ -1688,6 +1688,12 @@ def seed_audit_master_and_initial_data():
                             (oct_pid, s_no, f"NC-{s_no}", dept, nc_dt, desc, act, resp, t_dt, st),
                         )
 
+            try:
+                from seed_audit_nc_jun_aug import seed_audit_jun_aug_nc_tracker
+                seed_audit_jun_aug_nc_tracker(cur)
+            except Exception as jae:
+                print(f"  [WARNING] Jun-Aug NC Tracker seeding skipped: {jae}")
+
             # Ensure all Audit periods (Jun'26 - Oct'26 and any new months) have the parameter rows from Master Data
             cur.execute("SELECT id FROM billing_periods WHERE module = 'audit' ORDER BY start_date, id;")
             for (audit_pid,) in cur.fetchall():

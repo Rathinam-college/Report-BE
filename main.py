@@ -40,6 +40,23 @@ app.add_middleware(
 uploads_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads")
 os.makedirs(uploads_dir, exist_ok=True)
 app.mount("/uploads", StaticFiles(directory=uploads_dir), name="uploads")
+FOOD_DASHBOARD_IMAGE_TOPIC = "Food Dashboard Images"
+
+
+def _resolve_uploaded_file_path(file_path: str):
+    if not file_path.startswith("/uploads/"):
+        return None
+
+    relative_path = file_path[len("/uploads/"):].replace("/", os.sep)
+    uploads_root = os.path.realpath(uploads_dir)
+    local_path = os.path.realpath(os.path.join(uploads_root, relative_path))
+    try:
+        if os.path.commonpath((uploads_root, local_path)) != uploads_root:
+            raise HTTPException(status_code=400, detail="Invalid uploaded file path")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid uploaded file path")
+    return local_path
+
 
 @app.middleware("http")
 async def rewrite_report_subpath(request: Request, call_next):
@@ -7920,10 +7937,29 @@ async def upload_monthly_attachments(
     """
     Uploads one or more files (image, pdf, ppt, excel, doc) for a specific monthly entry.
     Saves files to backend/uploads and records them in PostgreSQL monthly_attachments.
+    Food dashboard images are grouped under uploads/images/<year>/<month>.
     """
     try:
-        up_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads")
+        up_dir = uploads_dir
         os.makedirs(up_dir, exist_ok=True)
+        topic_value = (topic or "").strip()
+        image_folder = None
+        if module == "food" and topic_value.casefold() == FOOD_DASHBOARD_IMAGE_TOPIC.casefold():
+            period_row = db.execute_query(
+                "SELECT period_code FROM billing_periods WHERE id = %s;",
+                (period_id,),
+                fetch_all=False
+            )
+            if not period_row:
+                raise HTTPException(status_code=404, detail="Billing period not found")
+            try:
+                period_date = datetime.strptime(str(period_row["period_code"]), "%Y-%m")
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Billing period must use a YYYY-MM month code")
+
+            year_folder = period_date.strftime("%Y")
+            month_folder = period_date.strftime("%B")
+            image_folder = os.path.join(up_dir, "images", year_folder, month_folder)
 
         created_records = []
         conn = db.get_db_connection()
@@ -7934,7 +7970,14 @@ async def upload_monthly_attachments(
                     safe_name = re.sub(r'[^a-zA-Z0-9_.-]', '_', orig_name)
                     unique_id = uuid.uuid4().hex[:10]
                     saved_filename = f"{unique_id}_{safe_name}"
-                    file_dest_path = os.path.join(up_dir, saved_filename)
+                    file_type = _detect_file_type(orig_name, is_link=False)
+                    if image_folder and file_type == "image":
+                        os.makedirs(image_folder, exist_ok=True)
+                        file_dest_path = os.path.join(image_folder, saved_filename)
+                        relative_url = f"/uploads/images/{year_folder}/{month_folder}/{saved_filename}"
+                    else:
+                        file_dest_path = os.path.join(up_dir, saved_filename)
+                        relative_url = f"/uploads/{saved_filename}"
 
                     content = await file.read()
                     file_size = len(content)
@@ -7942,8 +7985,6 @@ async def upload_monthly_attachments(
                         f_out.write(content)
 
                     mime_type = file.content_type or mimetypes.guess_type(orig_name)[0] or "application/octet-stream"
-                    file_type = _detect_file_type(orig_name, is_link=False)
-                    relative_url = f"/uploads/{saved_filename}"
 
                     cur.execute("""
                         INSERT INTO monthly_attachments (module, period_id, branch, file_name, file_type, file_path, file_size, mime_type, is_link, uploaded_by, topic)
@@ -7981,6 +8022,8 @@ async def upload_monthly_attachments(
             raise
         finally:
             db.release_db_connection(conn)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Upload failed: {str(e)}")
 
@@ -8070,15 +8113,12 @@ def delete_attachment(attachment_id: int):
 
         if not row.get("is_link"):
             file_path = row.get("file_path", "")
-            if file_path.startswith("/uploads/"):
-                saved_filename = file_path.replace("/uploads/", "")
-                up_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads")
-                local_file = os.path.join(up_dir, saved_filename)
-                if os.path.exists(local_file):
-                    try:
-                        os.remove(local_file)
-                    except Exception as fe:
-                        print(f"[Attachment Delete Notice] Could not remove physical file {local_file}: {fe}")
+            local_file = _resolve_uploaded_file_path(file_path)
+            if local_file and os.path.exists(local_file):
+                try:
+                    os.remove(local_file)
+                except Exception as fe:
+                    print(f"[Attachment Delete Notice] Could not remove physical file {local_file}: {fe}")
 
         db.execute_commit("DELETE FROM monthly_attachments WHERE id = %s;", (attachment_id,))
         return {"status": "success", "message": "Attachment deleted successfully", "deleted_id": attachment_id}
@@ -8097,14 +8137,14 @@ def _resolve_attachment_file(attachment_id: int):
     if not row:
         raise HTTPException(status_code=404, detail="Attachment not found")
     file_path = row.get("file_path") or ""
-    if row.get("is_link") or not file_path.startswith("/uploads/"):
+    if row.get("is_link"):
         raise HTTPException(status_code=400, detail="Attachment is an external link, not a local file")
-    saved_filename = os.path.basename(file_path)
-    up_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads")
-    local_file = os.path.join(up_dir, saved_filename)
+    local_file = _resolve_uploaded_file_path(file_path)
+    if not local_file:
+        raise HTTPException(status_code=400, detail="Attachment is not stored locally")
     if not os.path.exists(local_file):
         raise HTTPException(status_code=404, detail="Physical file not found on server")
-    mime_type = row.get("mime_type") or mimetypes.guess_type(row.get("file_name") or saved_filename)[0] or "application/octet-stream"
+    mime_type = row.get("mime_type") or mimetypes.guess_type(row.get("file_name") or os.path.basename(local_file))[0] or "application/octet-stream"
     return row, local_file, mime_type
 
 
@@ -8163,9 +8203,9 @@ def get_attachment_presentation_slides(attachment_id: int):
                 "slides": []
             }
 
-        saved_filename = file_path.replace("/uploads/", "")
-        up_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads")
-        local_file = os.path.join(up_dir, saved_filename)
+        local_file = _resolve_uploaded_file_path(file_path)
+        if not local_file:
+            raise HTTPException(status_code=400, detail="Attachment is not stored locally")
 
         if not os.path.exists(local_file):
             raise HTTPException(status_code=404, detail="Physical presentation file not found on server")

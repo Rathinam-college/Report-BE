@@ -274,6 +274,14 @@ MIGRATION_STEPS = [
         ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS income_demand NUMERIC(15, 2) DEFAULT 0.00;
         ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS income_paid NUMERIC(15, 2) DEFAULT 0.00;
         ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS income_unpaid NUMERIC(15, 2) DEFAULT 0.00;
+        ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS income_as_of_date DATE;
+        ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS income_period_type VARCHAR(20);
+        UPDATE hostel_census_entries h
+        SET income_as_of_date = bp.end_date
+        FROM billing_periods bp
+        WHERE bp.id = h.period_id
+          AND h.income_as_of_date IS NULL
+          AND (COALESCE(h.income_demand, 0) <> 0 OR COALESCE(h.income_paid, 0) <> 0 OR COALESCE(h.income_unpaid, 0) <> 0);
         ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS vacant_college_boys INT NOT NULL DEFAULT 35;
         ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS vacant_college_girls INT NOT NULL DEFAULT 69;
         ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS vacant_sports_boys INT NOT NULL DEFAULT 0;

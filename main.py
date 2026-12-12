@@ -126,6 +126,16 @@ def ensure_schema_compatibility():
         "ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS income_demand NUMERIC(15, 2) DEFAULT 0.00;",
         "ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS income_paid NUMERIC(15, 2) DEFAULT 0.00;",
         "ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS income_unpaid NUMERIC(15, 2) DEFAULT 0.00;",
+        "ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS income_as_of_date DATE;",
+        "ALTER TABLE hostel_census_entries ADD COLUMN IF NOT EXISTS income_period_type VARCHAR(20);",
+        """
+        UPDATE hostel_census_entries h
+        SET income_as_of_date = bp.end_date
+        FROM billing_periods bp
+        WHERE bp.id = h.period_id
+          AND h.income_as_of_date IS NULL
+          AND (COALESCE(h.income_demand, 0) <> 0 OR COALESCE(h.income_paid, 0) <> 0 OR COALESCE(h.income_unpaid, 0) <> 0);
+        """,
         """
         INSERT INTO hostel_master_parameters (
             s_no, param_key, param_name, section, section_order,
@@ -822,8 +832,7 @@ def create_period(req: PeriodCreate):
                     tickets_received, tickets_closed, tickets_open, tat_hours, quality_issues_received,
                     quality_issues_closed, quality_issues_open, incidents_count, power_units, power_cost,
                     water_purchase_cost, normal_water_litres, normal_water_cost, drinking_water_litres,
-                    drinking_water_cost, sq_feet, approved_budget, cumulative_budget_spent,
-                    income_demand, income_paid, income_unpaid
+                    drinking_water_cost, sq_feet, approved_budget, cumulative_budget_spent
                 )
                 SELECT %s, bed_capacity_boys, bed_capacity_girls, bed_capacity_total,
                     students_boys, students_girls, students_total, staff_boys, staff_girls, staff_total,
@@ -831,8 +840,7 @@ def create_period(req: PeriodCreate):
                     tickets_received, tickets_closed, tickets_open, tat_hours, quality_issues_received,
                     quality_issues_closed, quality_issues_open, incidents_count, power_units, power_cost,
                     water_purchase_cost, normal_water_litres, normal_water_cost, drinking_water_litres,
-                    drinking_water_cost, sq_feet, approved_budget, cumulative_budget_spent,
-                    income_demand, income_paid, income_unpaid
+                    drinking_water_cost, sq_feet, approved_budget, cumulative_budget_spent
                 FROM hostel_census_entries WHERE period_id = %s
                 ON CONFLICT (period_id) DO NOTHING;
                 """, (new_period["id"], req.clone_from_period_id))
@@ -3885,6 +3893,19 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         inc_unpaid = max(0.0, round(inc_demand - inc_paid, 2))
     else:
         inc_unpaid = float(_clean_num(raw_inc_unpaid, max(0.0, inc_demand - inc_paid)))
+    raw_income_as_of_date = hc.get("income_as_of_date")
+    try:
+        income_as_of_date = date.fromisoformat(str(raw_income_as_of_date)[:10]) if raw_income_as_of_date else None
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Income as-of date must be a valid date")
+    income_period_type = str(hc.get("income_period_type") or "").strip() or None
+    if income_period_type not in (None, "annual", "half_year"):
+        raise HTTPException(status_code=400, detail="Income period must be annual or half_year")
+    if any((inc_demand, inc_paid, inc_unpaid)):
+        if not income_as_of_date:
+            raise HTTPException(status_code=400, detail="Income as-of date is required when income values are entered")
+        if not income_period_type:
+            raise HTTPException(status_code=400, detail="Income period must be annual or half_year")
 
     nw_ltr = int(_clean_num(hc.get("normal_water_litres"), 0))
     nw_cost = float(_clean_num(hc.get("normal_water_cost"), 0.0))
@@ -3938,7 +3959,7 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         power_units, power_cost, water_purchase_cost,
         maintenance_expenses, expenses_occurred,
         approved_budget, cumulative_budget_spent, balance,
-        income_demand, income_paid, income_unpaid,
+        income_demand, income_paid, income_unpaid, income_as_of_date, income_period_type,
         normal_water_litres, normal_water_cost,
         drinking_water_litres, drinking_water_cost,
         sq_feet, per_student_cost_month, per_student_cost_day,
@@ -3964,7 +3985,7 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         %s, %s, %s,
         %s, %s,
         %s, %s, %s,
-        %s, %s, %s,
+        %s, %s, %s, %s, %s,
         %s, %s,
         %s, %s,
         %s, %s, %s,
@@ -4027,6 +4048,8 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         income_demand = EXCLUDED.income_demand,
         income_paid = EXCLUDED.income_paid,
         income_unpaid = EXCLUDED.income_unpaid,
+        income_as_of_date = COALESCE(EXCLUDED.income_as_of_date, hostel_census_entries.income_as_of_date),
+        income_period_type = COALESCE(EXCLUDED.income_period_type, hostel_census_entries.income_period_type),
         normal_water_litres = EXCLUDED.normal_water_litres,
         normal_water_cost = EXCLUDED.normal_water_cost,
         drinking_water_litres = EXCLUDED.drinking_water_litres,
@@ -4064,7 +4087,7 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         p_units, p_cost, w_pur,
         maint_exp, exp_occ,
         app_bud, cum_bud, bal,
-        round(inc_demand, 2), round(inc_paid, 2), round(inc_unpaid, 2),
+        round(inc_demand, 2), round(inc_paid, 2), round(inc_unpaid, 2), income_as_of_date, income_period_type,
         nw_ltr, nw_cost,
         dw_ltr, dw_cost,
         sq_ft, per_st_mo, per_st_day,
@@ -4411,6 +4434,20 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
     else:
         inc_unpaid = float(_clean_num(raw_inc_unpaid, max(0.0, inc_demand - inc_paid)))
 
+    raw_income_as_of_date = hc.get("income_as_of_date")
+    try:
+        income_as_of_date = date.fromisoformat(str(raw_income_as_of_date)[:10]) if raw_income_as_of_date else None
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Income as-of date must be a valid date")
+    income_period_type = str(hc.get("income_period_type") or "").strip() or None
+    if income_period_type not in (None, "annual", "half_year"):
+        raise HTTPException(status_code=400, detail="Income period must be annual or half_year")
+    if any((inc_demand, inc_paid, inc_unpaid)):
+        if not income_as_of_date:
+            raise HTTPException(status_code=400, detail="Income as-of date is required when income values are entered")
+        if not income_period_type:
+            raise HTTPException(status_code=400, detail="Income period must be annual or half_year")
+
     nw_ltr = int(_clean_num(hc.get("normal_water_litres"), 0))
     nw_cost = float(_clean_num(hc.get("normal_water_cost"), 0.0))
     dw_ltr = int(_clean_num(hc.get("drinking_water_litres"), 0))
@@ -4463,7 +4500,7 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         power_units, power_cost, water_purchase_cost,
         maintenance_expenses, expenses_occurred,
         approved_budget, cumulative_budget_spent, balance,
-        income_demand, income_paid, income_unpaid,
+        income_demand, income_paid, income_unpaid, income_as_of_date, income_period_type,
         normal_water_litres, normal_water_cost,
         drinking_water_litres, drinking_water_cost,
         sq_feet, per_student_cost_month, per_student_cost_day,
@@ -4489,7 +4526,7 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         %s, %s, %s,
         %s, %s,
         %s, %s, %s,
-        %s, %s, %s,
+        %s, %s, %s, %s, %s,
         %s, %s,
         %s, %s,
         %s, %s, %s,
@@ -4552,6 +4589,8 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         income_demand = EXCLUDED.income_demand,
         income_paid = EXCLUDED.income_paid,
         income_unpaid = EXCLUDED.income_unpaid,
+        income_as_of_date = COALESCE(EXCLUDED.income_as_of_date, hostel_census_entries.income_as_of_date),
+        income_period_type = COALESCE(EXCLUDED.income_period_type, hostel_census_entries.income_period_type),
         normal_water_litres = EXCLUDED.normal_water_litres,
         normal_water_cost = EXCLUDED.normal_water_cost,
         drinking_water_litres = EXCLUDED.drinking_water_litres,
@@ -4589,7 +4628,7 @@ def compute_and_upsert_hostel_census(cur, period_id: int, hc: Dict[str, Any]):
         p_units, p_cost, w_pur,
         maint_exp, exp_occ,
         app_bud, cum_bud, bal,
-        round(inc_demand, 2), round(inc_paid, 2), round(inc_unpaid, 2),
+        round(inc_demand, 2), round(inc_paid, 2), round(inc_unpaid, 2), income_as_of_date, income_period_type,
         nw_ltr, nw_cost,
         dw_ltr, dw_cost,
         sq_ft, per_st_mo, per_st_day,

@@ -195,6 +195,11 @@ CREATE TABLE IF NOT EXISTS hostel_census_entries (
     sq_feet             NUMERIC(12, 2) NOT NULL DEFAULT 231701.00,
     approved_budget     NUMERIC(14, 2) NOT NULL DEFAULT 131788118.00,
     cumulative_budget_spent NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+    income_demand       NUMERIC(15, 2) NOT NULL DEFAULT 0.00,
+    income_paid         NUMERIC(15, 2) NOT NULL DEFAULT 0.00,
+    income_unpaid       NUMERIC(15, 2) NOT NULL DEFAULT 0.00,
+    income_as_of_date   DATE,
+    income_period_type  VARCHAR(20),
     remarks             TEXT DEFAULT '',
     created_at          TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );

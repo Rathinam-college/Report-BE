@@ -43,6 +43,7 @@ or run `start.bat`.
 
 ## 📡 API Endpoints
 - `GET /api/health` / `GET /Report/api/health` - Server health check
+- `GET /api/development/report`, `POST /api/development/report/initialize`, and `PUT /api/development/report` - Load, initialize, and save the Development Operations report in PostgreSQL
 - `POST /api/auth/login` - User authentication
 - `GET /api/overview` - Dashboard analytical KPI summaries
 - `GET /api/matrix` - Dynamic multi-period operational matrix

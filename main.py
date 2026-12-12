@@ -626,6 +626,92 @@ def health_check():
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Database connection error: {str(e)}")
 
+@app.get("/api/development/report")
+def get_development_report():
+    try:
+        row = db.execute_query(
+            "SELECT report_data, updated_at FROM development_report_store WHERE id = 1",
+            fetch_all=False
+        )
+        if not row:
+            return {"exists": False}
+        updated_at = row["updated_at"]
+        return {
+            "exists": True,
+            "data": row["report_data"],
+            "updated_at": updated_at.isoformat() if hasattr(updated_at, "isoformat") else str(updated_at)
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Could not load Development Operations data: {str(e)}")
+
+@app.post("/api/development/report/initialize")
+async def initialize_development_report(request: Request):
+    try:
+        payload = await request.json()
+        report_data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(report_data, dict) or not isinstance(report_data.get("projects"), list):
+            raise HTTPException(status_code=400, detail="Report data must be an object containing a projects array.")
+
+        row = db.execute_query(
+            """
+            INSERT INTO development_report_store (id, report_data, updated_at)
+            VALUES (1, %s::jsonb, CURRENT_TIMESTAMP)
+            ON CONFLICT (id) DO NOTHING
+            RETURNING report_data, updated_at
+            """,
+            (json.dumps(report_data, ensure_ascii=False),),
+            fetch_all=False
+        )
+        if not row:
+            row = db.execute_query(
+                "SELECT report_data, updated_at FROM development_report_store WHERE id = 1",
+                fetch_all=False
+            )
+        updated_at = row["updated_at"]
+        return {
+            "exists": True,
+            "data": row["report_data"],
+            "updated_at": updated_at.isoformat() if hasattr(updated_at, "isoformat") else str(updated_at)
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Could not initialize Development Operations data: {str(e)}")
+
+@app.put("/api/development/report")
+async def save_development_report(request: Request):
+    try:
+        payload = await request.json()
+        report_data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(report_data, dict) or not isinstance(report_data.get("projects"), list):
+            raise HTTPException(status_code=400, detail="Report data must be an object containing a projects array.")
+        expected_updated_at = payload.get("expected_updated_at")
+        if not isinstance(expected_updated_at, str) or not expected_updated_at:
+            raise HTTPException(status_code=400, detail="The report version is required when saving.")
+
+        row = db.execute_query(
+            """
+            UPDATE development_report_store
+            SET report_data = %s::jsonb, updated_at = CURRENT_TIMESTAMP
+            WHERE id = 1 AND updated_at = %s::timestamptz
+            RETURNING report_data, updated_at
+            """,
+            (json.dumps(report_data, ensure_ascii=False), expected_updated_at),
+            fetch_all=False
+        )
+        if not row:
+            raise HTTPException(status_code=409, detail="Report data changed by another user.")
+        updated_at = row["updated_at"]
+        return {
+            "exists": True,
+            "data": row["report_data"],
+            "updated_at": updated_at.isoformat() if hasattr(updated_at, "isoformat") else str(updated_at)
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Could not save Development Operations data: {str(e)}")
+
 # -------------------------------------------------------------
 # BILLING PERIODS ENDPOINTS
 # -------------------------------------------------------------

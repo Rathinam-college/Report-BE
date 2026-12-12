@@ -16,6 +16,16 @@ import database as db
 
 MIGRATION_STEPS = [
     (
+        "Development Operations Report Store",
+        """
+        CREATE TABLE IF NOT EXISTS development_report_store (
+            id SMALLINT PRIMARY KEY CHECK (id = 1),
+            report_data JSONB NOT NULL,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+    ),
+    (
         "Enum Types",
         """
         DO $$ BEGIN

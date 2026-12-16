@@ -46,12 +46,18 @@ MIGRATION_STEPS = [
         """
         CREATE TABLE IF NOT EXISTS fiscal_years (
             id SERIAL PRIMARY KEY,
-            year_code VARCHAR(10) NOT NULL UNIQUE,
+            year_code VARCHAR(20) NOT NULL UNIQUE,
             start_date DATE NOT NULL,
             end_date DATE NOT NULL,
             is_active BOOLEAN NOT NULL DEFAULT true,
             created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
+        ALTER TABLE fiscal_years ALTER COLUMN year_code TYPE VARCHAR(20);
+        INSERT INTO fiscal_years (year_code, start_date, end_date, is_active)
+        VALUES
+            ('2026-2027', '2026-06-01', '2027-05-31', true),
+            ('2027-2028', '2027-06-01', '2028-05-31', true)
+        ON CONFLICT (year_code) DO NOTHING;
         """
     ),
     (
@@ -1077,6 +1083,75 @@ MIGRATION_STEPS = [
         ) AS v(s_no, metric_key, metric_label, boys, girls)
         WHERE NOT EXISTS (SELECT 1 FROM hostel_daily_bed_summary LIMIT 1);
         """
+    ),
+    (
+        "Master Sheet Yearly Attachments & Purchase Period Integrity",
+        """
+        CREATE TABLE IF NOT EXISTS master_sheet_attachments (
+            id SERIAL PRIMARY KEY,
+            module VARCHAR(50) NOT NULL DEFAULT 'food',
+            fiscal_year_id INT NULL REFERENCES fiscal_years(id) ON DELETE SET NULL,
+            fiscal_year_code VARCHAR(20) NOT NULL DEFAULT '2026-2027',
+            title VARCHAR(255) NOT NULL DEFAULT '',
+            file_name VARCHAR(255) NOT NULL,
+            file_type VARCHAR(50) NOT NULL DEFAULT 'excel',
+            file_path TEXT NOT NULL,
+            file_size BIGINT DEFAULT 0,
+            mime_type VARCHAR(150) DEFAULT '',
+            is_link BOOLEAN DEFAULT FALSE,
+            notes TEXT DEFAULT '',
+            uploaded_by VARCHAR(100) DEFAULT 'User',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_master_sheet_mod_fy
+            ON master_sheet_attachments(module, fiscal_year_code, created_at DESC);
+
+        DELETE FROM purchase_summary1_team_a WHERE period_id NOT IN (SELECT id FROM billing_periods WHERE module = 'purchase');
+        DELETE FROM purchase_summary1_team_b WHERE period_id NOT IN (SELECT id FROM billing_periods WHERE module = 'purchase');
+        DELETE FROM purchase_summary2_team_a WHERE period_id NOT IN (SELECT id FROM billing_periods WHERE module = 'purchase');
+        DELETE FROM purchase_summary2_team_b WHERE period_id NOT IN (SELECT id FROM billing_periods WHERE module = 'purchase');
+        DELETE FROM purchase_summary_entries WHERE period_id NOT IN (SELECT id FROM billing_periods WHERE module = 'purchase');
+        DELETE FROM purchase_summary2_entries WHERE period_id NOT IN (SELECT id FROM billing_periods WHERE module = 'purchase');
+        """
+    ),
+    (
+        "Asset Audit Master & Entry Tables",
+        """
+        CREATE TABLE IF NOT EXISTS asset_audit_master_items (
+            id SERIAL PRIMARY KEY,
+            section_key VARCHAR(60) NOT NULL,
+            row_order INT NOT NULL DEFAULT 1,
+            s_no VARCHAR(20) NOT NULL DEFAULT '',
+            label_primary VARCHAR(200) NOT NULL DEFAULT '',
+            label_secondary VARCHAR(200) NOT NULL DEFAULT '',
+            row_kind VARCHAR(40) NOT NULL DEFAULT 'count',
+            default_value NUMERIC(14, 2) NOT NULL DEFAULT 0,
+            default_text TEXT NOT NULL DEFAULT '',
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_asset_audit_master_sec
+            ON asset_audit_master_items(section_key, row_order, id);
+
+        CREATE TABLE IF NOT EXISTS asset_audit_entries (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            section_key VARCHAR(60) NOT NULL,
+            row_order INT NOT NULL DEFAULT 1,
+            s_no VARCHAR(20) NOT NULL DEFAULT '',
+            label_primary VARCHAR(200) NOT NULL DEFAULT '',
+            label_secondary VARCHAR(200) NOT NULL DEFAULT '',
+            row_kind VARCHAR(40) NOT NULL DEFAULT 'count',
+            count_value NUMERIC(14, 2) NOT NULL DEFAULT 0,
+            details_text TEXT NOT NULL DEFAULT '',
+            updated_by VARCHAR(100) DEFAULT '',
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_asset_audit_entries_period_sec
+            ON asset_audit_entries(period_id, section_key, row_order, id);
+        """
     )
 ]
 
@@ -1164,6 +1239,11 @@ def run_migrations():
         seed_cctv_aug_to_nov_2026_camera_status()
     except Exception as cc_e:
         print(f"  [WARNING] CCTV Aug-Nov 2026 Camera Status Seeding skipped: {cc_e}")
+
+    try:
+        seed_asset_audit_master_and_initial_data()
+    except Exception as aa_e:
+        print(f"  [WARNING] Asset Audit Master Seeding skipped: {aa_e}")
 
     return True
 
@@ -2161,6 +2241,135 @@ def seed_cctv_aug_to_nov_2026_camera_status():
                     )
         conn.commit()
         print("  [OK] Aug-Nov 2026 CCTV Camera Status Seeded & Verified")
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        db.release_db_connection(conn)
+
+
+def seed_asset_audit_master_and_initial_data():
+    """Seeds Asset Audit billing period, Master Data template items, and initial entries idempotently if empty."""
+    conn = db.get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, period_code FROM billing_periods WHERE module = 'asset_audit' ORDER BY start_date ASC, id ASC;"
+            )
+            aa_periods = cur.fetchall()
+            nov_row = next((r for r in aa_periods if r[1] == "2026-11"), None)
+            dec_row = next((r for r in aa_periods if r[1] == "2026-12"), None)
+            if not aa_periods:
+                cur.execute("SELECT id FROM fiscal_years ORDER BY id ASC LIMIT 1;")
+                fy = cur.fetchone()
+                fy_id = fy[0] if fy else 1
+                cur.execute(
+                    """
+                    INSERT INTO billing_periods (
+                        fiscal_year_id, period_code, period_label, start_date, end_date,
+                        operating_days, is_closed, module, branch
+                    )
+                    VALUES (%s, '2026-11', 'Nov''26', '2026-11-01', '2026-11-30', 30, FALSE, 'asset_audit', 'all')
+                    RETURNING id;
+                    """,
+                    (fy_id,),
+                )
+                init_pid = cur.fetchone()[0]
+            elif not nov_row and dec_row and len(aa_periods) == 1:
+                cur.execute(
+                    "SELECT COUNT(*) FROM asset_audit_entries WHERE period_id = %s AND COALESCE(updated_by, '') <> 'system_seed';",
+                    (dec_row[0],),
+                )
+                non_seed_cnt = cur.fetchone()[0]
+                if non_seed_cnt == 0:
+                    cur.execute(
+                        """
+                        UPDATE billing_periods
+                        SET period_code = '2026-11',
+                            period_label = 'Nov''26',
+                            start_date = '2026-11-01',
+                            end_date = '2026-11-30',
+                            operating_days = 30
+                        WHERE id = %s;
+                        """,
+                        (dec_row[0],),
+                    )
+                init_pid = dec_row[0]
+            else:
+                init_pid = (nov_row or aa_periods[0])[0]
+
+            master_seed_rows = [
+                # 1. Asset Category Summary
+                ("category_summary", 1, "1", "Electrical", "", "count", 25283, ""),
+                ("category_summary", 2, "2", "Equipment", "", "count", 3155, ""),
+                ("category_summary", 3, "3", "Furniture", "", "count", 48674, ""),
+                ("category_summary", 4, "4", "IT Equipment", "", "count", 6030, ""),
+                ("category_summary", 5, "5", "Kitchen", "", "count", 11718, ""),
+                ("category_summary", 6, "6", "Machinery", "", "count", 62, ""),
+                ("category_summary", 7, "7", "Safety Equipment", "", "count", 1230, ""),
+                ("category_summary", 8, "8", "Vehicles", "", "count", 269, ""),
+                # 2. Department / Company Assets (IT Office)
+                ("it_office_dept", 1, "1", "Molecular", "Admin – IT Office", "count", 691, ""),
+                ("it_office_dept", 2, "2", "Visual Sculptors", "Admin – IT Office", "count", 375, ""),
+                ("it_office_dept", 3, "3", "Kode Astra", "SEZ – IT Office", "count", 379, ""),
+                ("it_office_dept", 4, "4", "Cyber Security", "Admin – IT Office", "count", 367, ""),
+                ("it_office_dept", 5, "5", "Aezion", "Admin – IT Office", "count", 206, ""),
+                # 3. Main Store - Asset Code Processing
+                ("main_store_code", 1, "1", "Department", "", "meta", 0, "Main Store"),
+                ("main_store_code", 2, "2", "Process", "", "meta", 0, "Asset Code Processing"),
+                ("main_store_code", 3, "3", "Asset Type", "", "meta", 0, "New Purchase Materials"),
+                ("main_store_code", 4, "4", "Coverage", "", "meta", 0, "Academic & Non-Academic"),
+                ("main_store_code", 5, "", "Electrical", "New Purchase Bills Categories", "bill_category", 0, "Included"),
+                ("main_store_code", 6, "", "Furniture", "New Purchase Bills Categories", "bill_category", 0, "Included"),
+                ("main_store_code", 7, "", "Vehicles", "New Purchase Bills Categories", "bill_category", 0, "Included"),
+                ("main_store_code", 8, "", "IT Equipment", "New Purchase Bills Categories", "bill_category", 0, "Included"),
+                ("main_store_code", 9, "", "Kitchen Equipment", "New Purchase Bills Categories", "bill_category", 0, "Included"),
+                ("main_store_code", 10, "", "Total Asset Codes Created", "New Purchase Bills Categories", "total_codes", 4121, "4,121"),
+                # 4. Physical Asset Audited Tenant Master Entry Report
+                ("tenant_master_entry", 1, "1", "Transport Vehicles Spares Entry", "", "count", 160, ""),
+                ("tenant_master_entry", 2, "2", "KPM – North Building Store", "", "count", 110, ""),
+                ("tenant_master_entry", 3, "3", "Avantor (SEZ – IT Office)", "", "count", 4150, ""),
+                ("tenant_master_entry", 4, "4", "Visual Sculptures (Admin – IT Office)", "", "count", 79, ""),
+                ("tenant_master_entry", 5, "5", "Kings – 5", "", "count", 804, ""),
+                # 5. Asset Sticker Work - Summary Report
+                ("sticker_work", 1, "1", "Kings – 5", "Asset Sticker Work", "count", 2850, ""),
+                ("sticker_work", 2, "2", "Chanakya Block", "New Received Furniture", "count", 66, ""),
+                ("sticker_work", 3, "3", "Main Store", "New Received Lights", "count", 45, ""),
+                ("sticker_work", 4, "4", "Divas – 2 Extension", "Asset Sticker Work", "count", 789, ""),
+            ]
+
+            cur.execute("SELECT COUNT(*) FROM asset_audit_master_items;")
+            if cur.fetchone()[0] == 0:
+                for sec_k, ord_i, s_no, p_lbl, s_lbl, r_kind, d_val, d_txt in master_seed_rows:
+                    cur.execute(
+                        """
+                        INSERT INTO asset_audit_master_items (
+                            section_key, row_order, s_no, label_primary, label_secondary, row_kind, default_value, default_text
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s);
+                        """,
+                        (sec_k, ord_i, s_no, p_lbl, s_lbl, r_kind, d_val, d_txt),
+                    )
+
+            cur.execute("SELECT COUNT(*) FROM asset_audit_entries;")
+            if cur.fetchone()[0] == 0:
+                for sec_k, ord_i, s_no, p_lbl, s_lbl, r_kind, d_val, d_txt in master_seed_rows:
+                    cur.execute(
+                        """
+                        INSERT INTO asset_audit_entries (
+                            period_id, section_key, row_order, s_no, label_primary, label_secondary,
+                            row_kind, count_value, details_text, updated_by
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'system_seed');
+                        """,
+                        (init_pid, sec_k, ord_i, s_no, p_lbl, s_lbl, r_kind, d_val, d_txt),
+                    )
+
+        conn.commit()
+        print("  [OK] Asset Audit Master Data & Initial Entries Seeded & Verified")
     except Exception:
         try:
             conn.rollback()

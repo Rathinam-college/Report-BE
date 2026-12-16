@@ -2,6 +2,7 @@ from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, Form, Res
 from fastapi.responses import FileResponse
 from starlette.staticfiles import StaticFiles
 import os
+import csv
 import uuid
 import mimetypes
 import shutil
@@ -13,6 +14,7 @@ from decimal import Decimal
 import re
 import json
 import bcrypt
+import math
 import database as db
 import system_manager
 import formula_engine as fe
@@ -646,6 +648,7 @@ def login(req: LoginRequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
 @app.get("/api/health")
 def health_check():
     try:
@@ -893,6 +896,28 @@ def create_period(req: PeriodCreate):
                     conn.commit()
                 finally:
                     db.release_db_connection(conn)
+            elif mod == "asset_audit":
+                conn = db.get_db_connection()
+                try:
+                    with conn.cursor() as cur:
+                        _ensure_asset_audit_tables(cur)
+                        cur.execute(
+                            """
+                            INSERT INTO asset_audit_entries (
+                                period_id, section_key, row_order, s_no, label_primary, label_secondary,
+                                row_kind, count_value, details_text, updated_by
+                            )
+                            SELECT %s, section_key, row_order, s_no, label_primary, label_secondary,
+                                   row_kind, count_value, details_text, 'cloned_month'
+                            FROM asset_audit_entries
+                            WHERE period_id = %s
+                            ORDER BY section_key, row_order ASC, id ASC;
+                            """,
+                            (new_period["id"], req.clone_from_period_id),
+                        )
+                    conn.commit()
+                finally:
+                    db.release_db_connection(conn)
         elif mod == "audit":
             conn = db.get_db_connection()
             try:
@@ -902,16 +927,8 @@ def create_period(req: PeriodCreate):
             finally:
                 db.release_db_connection(conn)
         elif mod == "purchase":
-            conn = db.get_db_connection()
-            try:
-                with conn.cursor() as cur:
-                    _seed_purchase_period_from_last_month(cur, new_period["id"], team="A")
-                    _seed_purchase_summary2_from_last_month(cur, new_period["id"], team="A")
-                    _seed_purchase_period_from_last_month(cur, new_period["id"], team="B")
-                    _seed_purchase_summary2_from_last_month(cur, new_period["id"], team="B")
-                conn.commit()
-            finally:
-                db.release_db_connection(conn)
+            # New un-cloned Purchase billing periods start clean without auto-copying prior month numbers.
+            pass
         elif mod == "cctv":
             conn = db.get_db_connection()
             try:
@@ -1438,6 +1455,7 @@ def save_food_power_water(req: Dict[str, Any]):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+
 @app.post("/api/food/budget-tracking/sync")
 def sync_food_budget_tracking():
     """
@@ -1600,6 +1618,7 @@ def delete_period(period_id: int):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 
 
@@ -2468,6 +2487,7 @@ def create_cost_head(req: CostHeadCreate):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
 @app.put("/api/master/cost-heads/{cost_head_id}")
 def update_cost_head(cost_head_id: int, req: CostHeadUpdate):
     try:
@@ -2513,6 +2533,7 @@ def update_cost_head(cost_head_id: int, req: CostHeadUpdate):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 @app.post("/api/master/reorder-cost-heads")
 def reorder_cost_heads(req: ReorderCostHeadsRequest):
@@ -2725,6 +2746,7 @@ def create_category(req: CategoryCreate):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
 @app.put("/api/master/categories/{category_id}")
 def update_category(category_id: int, req: CategoryUpdate):
     try:
@@ -2804,6 +2826,7 @@ def update_category(category_id: int, req: CategoryUpdate):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
 @app.delete("/api/master/categories/{category_id}")
 def delete_category(category_id: int):
     """
@@ -2868,6 +2891,7 @@ def delete_category(category_id: int):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 @app.post("/api/master/categories/batch-delete")
 def batch_delete_categories(req: BatchDeleteRequest):
@@ -2944,6 +2968,7 @@ def batch_delete_categories(req: BatchDeleteRequest):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 @app.post("/api/master/categories/reorder")
 @app.post("/api/master/reorder-categories")
@@ -3036,6 +3061,7 @@ def update_category_formula(formula_id: int, req: CategoryFormulaUpdate):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
 @app.delete("/api/master/category-formulas/{formula_id}")
 def delete_category_formula(formula_id: int):
     try:
@@ -3048,6 +3074,7 @@ def delete_category_formula(formula_id: int):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 # -------------------------------------------------------------
 # HOSTEL MASTER PARAMETERS CRUD ENDPOINTS
@@ -3163,6 +3190,7 @@ def create_hostel_parameter(req: Dict[str, Any]):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
 @app.put("/api/hostel/parameters/{param_id}")
 def update_hostel_parameter(param_id: int, req: Dict[str, Any]):
     """
@@ -3217,6 +3245,7 @@ def update_hostel_parameter(param_id: int, req: Dict[str, Any]):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
 @app.delete("/api/hostel/parameters/{param_id}")
 def delete_hostel_parameter(param_id: int):
     """
@@ -3240,6 +3269,7 @@ def delete_hostel_parameter(param_id: int):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 # -------------------------------------------------------------
 # TRANSPORT MASTER PARAMETERS CRUD ENDPOINTS
@@ -3353,6 +3383,7 @@ def create_transport_parameter(req: Dict[str, Any]):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
 @app.put("/api/transport/parameters/{param_id}")
 def update_transport_parameter(param_id: int, req: Dict[str, Any]):
     """
@@ -3407,6 +3438,7 @@ def update_transport_parameter(param_id: int, req: Dict[str, Any]):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
 @app.delete("/api/transport/parameters/{param_id}")
 def delete_transport_parameter(param_id: int):
     """
@@ -3430,6 +3462,7 @@ def delete_transport_parameter(param_id: int):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 @app.post("/api/transport/parameters/reorder")
 def reorder_transport_parameters(req: ReorderParametersRequest):
@@ -3544,6 +3577,7 @@ def create_cctv_parameter(req: Dict[str, Any]):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+
 @app.put("/api/cctv/parameters/{param_id}")
 def update_cctv_parameter(param_id: int, req: Dict[str, Any]):
     try:
@@ -3567,6 +3601,7 @@ def update_cctv_parameter(param_id: int, req: Dict[str, Any]):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+
 @app.delete("/api/cctv/parameters/{param_id}")
 def delete_cctv_parameter(param_id: int):
     try:
@@ -3579,6 +3614,7 @@ def delete_cctv_parameter(param_id: int):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 
 @app.post("/api/cctv/parameters/reorder")
@@ -3797,6 +3833,7 @@ def save_cctv_entry(req: Dict[str, Any]):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 
 
@@ -6940,6 +6977,7 @@ def save_audit_non_academic_report(req: Dict[str, Any]):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+
 @app.get("/api/audit/non-academic-schedule")
 def get_audit_non_academic_schedule(period_id: str = "all"):
     try:
@@ -6997,6 +7035,7 @@ def save_audit_non_academic_schedule(req: Dict[str, Any]):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 
 @app.get("/api/audit/nc-tracker")
@@ -7064,6 +7103,7 @@ def save_audit_nc_tracker(req: Dict[str, Any]):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+
 @app.get("/api/audit/internal-report")
 def get_audit_internal_report(period_id: str = "all"):
     try:
@@ -7120,6 +7160,7 @@ def save_audit_internal_report(req: Dict[str, Any]):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 
 @app.get("/api/audit/summary")
@@ -7273,6 +7314,7 @@ def create_audit_master_department(req: Dict[str, Any]):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+
 @app.put("/api/audit/master-departments/{item_id}")
 def update_audit_master_department(item_id: int, req: Dict[str, Any]):
     try:
@@ -7310,6 +7352,7 @@ def update_audit_master_department(item_id: int, req: Dict[str, Any]):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 
 @app.delete("/api/audit/master-departments/{item_id}")
@@ -7400,6 +7443,7 @@ def create_new_user(req: UserCreate):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
 @app.put("/api/users/{user_id}")
 def update_user(user_id: int, req: UserUpdate):
     try:
@@ -7441,6 +7485,7 @@ def update_user(user_id: int, req: UserUpdate):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
 @app.delete("/api/users/{user_id}")
 def delete_user(user_id: int):
     try:
@@ -7462,6 +7507,7 @@ def delete_user(user_id: int):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 # -------------------------------------------------------------
 # PAGE ACCESS CONTROL (PERMISSIONS)
@@ -8216,6 +8262,328 @@ def view_attachment_file(attachment_id: int):
     )
 
 
+def _extract_pptx_slides(local_file: str):
+    """Extracts structured slides from a local .pptx presentation file."""
+    import pptx
+
+    prs = pptx.Presentation(local_file)
+    slides_data = []
+
+    for idx, slide in enumerate(prs.slides):
+        slide_num = idx + 1
+        title = ""
+        if slide.shapes.title and slide.shapes.title.text:
+            title = slide.shapes.title.text.strip()
+
+        text_blocks = []
+        tables = []
+        has_image = False
+
+        for shape in slide.shapes:
+            if shape.has_table:
+                tbl = shape.table
+                table_matrix = []
+                for r in tbl.rows:
+                    row_vals = [cell.text.strip() for cell in r.cells]
+                    table_matrix.append(row_vals)
+                if table_matrix:
+                    tables.append(table_matrix)
+            elif shape.shape_type == 13:
+                has_image = True
+            elif shape.has_text_frame and shape != slide.shapes.title:
+                for p in shape.text_frame.paragraphs:
+                    p_text = p.text.strip()
+                    if p_text:
+                        text_blocks.append({
+                            "text": p_text,
+                            "level": p.level or 0
+                        })
+
+        notes = ""
+        try:
+            if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
+                notes = slide.notes_slide.notes_text_frame.text.strip()
+        except Exception:
+            pass
+
+        if not title and text_blocks:
+            title = text_blocks[0]["text"]
+            text_blocks = text_blocks[1:]
+        elif not title:
+            title = f"Slide {slide_num}"
+
+        slides_data.append({
+            "slide_number": slide_num,
+            "title": title,
+            "text_blocks": text_blocks,
+            "tables": tables,
+            "has_image": has_image,
+            "notes": notes
+        })
+
+    return slides_data
+
+
+def _build_external_preview_url(raw_url: str) -> Dict[str, Any]:
+    """Converts common cloud document/sheet links into embeddable preview URLs where supported."""
+    u = (raw_url or "").strip()
+    embed_url = u
+    provider = "web"
+
+    sheet_match = re.search(r"docs\.google\.com/spreadsheets/d/([a-zA-Z0-9_-]+)", u)
+    doc_match = re.search(r"docs\.google\.com/document/d/([a-zA-Z0-9_-]+)", u)
+    slide_match = re.search(r"docs\.google\.com/presentation/d/([a-zA-Z0-9_-]+)", u)
+    drive_file_match = re.search(r"drive\.google\.com/(?:file/d/|open\?id=)([a-zA-Z0-9_-]+)", u)
+    drive_folder_match = re.search(r"drive\.google\.com/drive/(?:u/\d+/)?folders/([a-zA-Z0-9_-]+)", u)
+
+    if sheet_match:
+        gid_match = re.search(r"[?#&]gid=(\d+)", u)
+        gid_qs = f"&gid={gid_match.group(1)}" if gid_match else ""
+        embed_url = f"https://docs.google.com/spreadsheets/d/{sheet_match.group(1)}/preview?rm=minimal{gid_qs}"
+        provider = "google_sheets"
+    elif doc_match:
+        embed_url = f"https://docs.google.com/document/d/{doc_match.group(1)}/preview"
+        provider = "google_docs"
+    elif slide_match:
+        embed_url = f"https://docs.google.com/presentation/d/{slide_match.group(1)}/embed?start=false&loop=false&delayms=3000"
+        provider = "google_slides"
+    elif drive_file_match:
+        embed_url = f"https://drive.google.com/file/d/{drive_file_match.group(1)}/preview"
+        provider = "google_drive_file"
+    elif drive_folder_match:
+        embed_url = f"https://drive.google.com/embeddedfolderview?id={drive_folder_match.group(1)}#list"
+        provider = "google_drive_folder"
+
+    return {
+        "url": u,
+        "embed_url": embed_url,
+        "provider": provider,
+        "embeddable": True,
+    }
+
+
+def _format_cell_preview_value(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        return "TRUE" if val else "FALSE"
+    if isinstance(val, datetime):
+        return val.strftime("%d-%m-%Y %H:%M") if (val.hour or val.minute) else val.strftime("%d-%m-%Y")
+    if isinstance(val, date):
+        return val.strftime("%d-%m-%Y")
+    if isinstance(val, Decimal):
+        f = float(val)
+        return str(int(f)) if f.is_integer() else f"{f:,.2f}".rstrip("0").rstrip(".")
+    if isinstance(val, float):
+        if math.isnan(val) or math.isinf(val):
+            return ""
+        return str(int(val)) if val.is_integer() else f"{round(val, 4)}"
+    return str(val)
+
+
+def _extract_spreadsheet_preview(local_file: str, orig_name: str, max_rows: int = 250, max_cols: int = 35) -> Dict[str, Any]:
+    """Extracts tabular sheet previews from .xlsx, .xlsm, or .csv files."""
+    lower_name = (orig_name or local_file).lower()
+
+    if lower_name.endswith(".csv"):
+        raw_rows = []
+        used_encoding = "utf-8-sig"
+        for enc in ("utf-8-sig", "utf-8", "latin-1"):
+            try:
+                with open(local_file, "r", encoding=enc, newline="") as fh:
+                    reader = csv.reader(fh)
+                    raw_rows = [list(r) for r in reader]
+                used_encoding = enc
+                break
+            except UnicodeDecodeError:
+                continue
+
+        max_detected_cols = max((len(r) for r in raw_rows), default=0)
+        shown_rows = raw_rows[:max_rows]
+        shown_cols = min(max_detected_cols, max_cols)
+        normalized_rows = [
+            [_format_cell_preview_value(r[c]) if c < len(r) else "" for c in range(shown_cols)]
+            for r in shown_rows
+        ]
+        return {
+            "status": "success",
+            "preview_kind": "spreadsheet",
+            "sheets": [
+                {
+                    "name": os.path.splitext(orig_name or "Sheet1")[0] or "Sheet1",
+                    "total_rows": len(raw_rows),
+                    "total_cols": max_detected_cols,
+                    "shown_rows": len(normalized_rows),
+                    "shown_cols": shown_cols,
+                    "truncated": len(raw_rows) > max_rows or max_detected_cols > max_cols,
+                    "encoding": used_encoding,
+                    "rows": normalized_rows,
+                }
+            ],
+        }
+
+    if lower_name.endswith(".xls") and not lower_name.endswith(".xlsx") and not lower_name.endswith(".xlsm"):
+        return {
+            "status": "unsupported_format",
+            "preview_kind": "unsupported_spreadsheet",
+            "message": "Legacy binary .xls files cannot be parsed inline; please save as .xlsx/.csv or download the file.",
+            "sheets": [],
+        }
+
+    import openpyxl
+
+    wb = openpyxl.load_workbook(local_file, read_only=True, data_only=True)
+    try:
+        sheets_payload = []
+        for sheet_name in wb.sheetnames[:15]:
+            ws = wb[sheet_name]
+            collected = []
+            total_rows = 0
+            max_col_seen = 0
+            for idx, row_vals in enumerate(ws.iter_rows(values_only=True), start=1):
+                total_rows = idx
+                row_list = [_format_cell_preview_value(c) for c in row_vals[:max_cols]]
+                while row_list and row_list[-1] == "":
+                    row_list.pop()
+                if row_list:
+                    max_col_seen = max(max_col_seen, len(row_list))
+                if idx <= max_rows:
+                    collected.append(row_list)
+
+            while collected and all(cell == "" for cell in collected[-1]):
+                collected.pop()
+
+            shown_cols = max((len(r) for r in collected), default=0)
+            padded_rows = [
+                r + [""] * max(0, shown_cols - len(r))
+                for r in collected
+            ]
+            sheets_payload.append({
+                "name": sheet_name,
+                "total_rows": total_rows,
+                "total_cols": max(max_col_seen, int(ws.max_column or shown_cols)),
+                "shown_rows": len(padded_rows),
+                "shown_cols": shown_cols,
+                "truncated": total_rows > max_rows or int(ws.max_column or 0) > max_cols,
+                "rows": padded_rows,
+            })
+
+        return {
+            "status": "success",
+            "preview_kind": "spreadsheet",
+            "sheets": sheets_payload,
+        }
+    finally:
+        wb.close()
+
+
+def _build_record_preview_payload(row: Dict[str, Any], view_url: str, download_url: str) -> Dict[str, Any]:
+    """Builds a unified in-app preview payload for uploaded files and external links."""
+    base = {
+        "id": row["id"],
+        "file_name": row.get("file_name") or "",
+        "file_type": row.get("file_type") or "other",
+        "is_link": bool(row.get("is_link")),
+        "view_url": view_url,
+        "download_url": download_url,
+    }
+
+    if base["is_link"]:
+        link_info = _build_external_preview_url(row.get("file_path") or "")
+        return {
+            "status": "success",
+            "preview_kind": "link",
+            **base,
+            **link_info,
+        }
+
+    file_path = row.get("file_path") or ""
+    local_file = _resolve_uploaded_file_path(file_path)
+    if not local_file:
+        raise HTTPException(status_code=400, detail="File is not stored locally")
+    if not os.path.exists(local_file):
+        raise HTTPException(status_code=404, detail="Physical file not found on server")
+
+    ftype = base["file_type"]
+    if ftype == "excel":
+        try:
+            sheet_data = _extract_spreadsheet_preview(local_file, base["file_name"])
+            return {**base, **sheet_data}
+        except Exception as se:
+            return {
+                "status": "parse_error",
+                "preview_kind": "spreadsheet_error",
+                "message": f"Could not parse spreadsheet preview: {str(se)}",
+                "sheets": [],
+                **base,
+            }
+
+    if ftype == "ppt":
+        if not local_file.lower().endswith(".pptx"):
+            return {
+                "status": "legacy_format",
+                "preview_kind": "ppt",
+                "message": "Direct slide extraction supports PPTX format. Download the presentation to view.",
+                "total_slides": 0,
+                "slides": [],
+                **base,
+            }
+        try:
+            slides_data = _extract_pptx_slides(local_file)
+            return {
+                "status": "success",
+                "preview_kind": "ppt",
+                "total_slides": len(slides_data),
+                "slides": slides_data,
+                **base,
+            }
+        except Exception as pe:
+            return {
+                "status": "parse_error",
+                "preview_kind": "ppt",
+                "message": f"Could not parse PPTX slides: {str(pe)}",
+                "total_slides": 0,
+                "slides": [],
+                **base,
+            }
+
+    if local_file.lower().endswith((".txt", ".log", ".json", ".md", ".csv")):
+        try:
+            with open(local_file, "r", encoding="utf-8", errors="replace") as fh:
+                snippet = fh.read(120000)
+            return {
+                "status": "success",
+                "preview_kind": "text",
+                "text": snippet,
+                **base,
+            }
+        except Exception:
+            pass
+
+    return {
+        "status": "success",
+        "preview_kind": ftype,
+        **base,
+    }
+
+
+@app.get("/api/attachments/{attachment_id}/preview")
+def preview_monthly_attachment(attachment_id: int):
+    """Returns structured in-app preview data (spreadsheet sheets, PPT slides, embed link, or inline media URL)."""
+    row = db.execute_query(
+        "SELECT id, file_name, file_type, file_path, is_link FROM monthly_attachments WHERE id = %s;",
+        (attachment_id,),
+        fetch_all=False,
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+    return _build_record_preview_payload(
+        row,
+        view_url=f"/api/attachments/{attachment_id}/view",
+        download_url=f"/api/attachments/{attachment_id}/download",
+    )
+
+
 @app.get("/api/attachments/{attachment_id}/slides")
 def get_attachment_presentation_slides(attachment_id: int):
     """
@@ -8262,62 +8630,7 @@ def get_attachment_presentation_slides(attachment_id: int):
             }
 
         try:
-            import pptx
-            prs = pptx.Presentation(local_file)
-            slides_data = []
-
-            for idx, slide in enumerate(prs.slides):
-                slide_num = idx + 1
-                title = ""
-                if slide.shapes.title and slide.shapes.title.text:
-                    title = slide.shapes.title.text.strip()
-
-                text_blocks = []
-                tables = []
-                has_image = False
-
-                for shape in slide.shapes:
-                    if shape.has_table:
-                        tbl = shape.table
-                        table_matrix = []
-                        for row_idx, r in enumerate(tbl.rows):
-                            row_vals = [cell.text.strip() for cell in r.cells]
-                            table_matrix.append(row_vals)
-                        if table_matrix:
-                            tables.append(table_matrix)
-
-                    elif shape.has_text_frame and shape != slide.shapes.title:
-                        for p in shape.text_frame.paragraphs:
-                            p_text = p.text.strip()
-                            if p_text:
-                                text_blocks.append({
-                                    "text": p_text,
-                                    "level": p.level or 0
-                                })
-
-                notes = ""
-                try:
-                    if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
-                        notes = slide.notes_slide.notes_text_frame.text.strip()
-                except Exception:
-                    pass
-
-                # If title was not found via placeholder, infer from first text block
-                if not title and text_blocks:
-                    title = text_blocks[0]["text"]
-                    text_blocks = text_blocks[1:]
-                elif not title:
-                    title = f"Slide {slide_num}"
-
-                slides_data.append({
-                    "slide_number": slide_num,
-                    "title": title,
-                    "text_blocks": text_blocks,
-                    "tables": tables,
-                    "has_image": has_image,
-                    "notes": notes
-                })
-
+            slides_data = _extract_pptx_slides(local_file)
             return {
                 "status": "success",
                 "attachment_id": attachment_id,
@@ -8340,6 +8653,494 @@ def get_attachment_presentation_slides(attachment_id: int):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+
+# ==============================================================================
+# MASTER SHEET (FULL FISCAL YEAR & NEXT-YEAR COMMON DOCUMENTS, LINKS & PREVIEW)
+# ==============================================================================
+
+def _ensure_default_fiscal_years(cur):
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS fiscal_years (
+            id SERIAL PRIMARY KEY,
+            year_code VARCHAR(20) NOT NULL UNIQUE,
+            start_date DATE NOT NULL,
+            end_date DATE NOT NULL,
+            is_active BOOLEAN NOT NULL DEFAULT true,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        INSERT INTO fiscal_years (year_code, start_date, end_date, is_active)
+        VALUES
+            ('2026-2027', '2026-06-01', '2027-05-31', true),
+            ('2027-2028', '2027-06-01', '2028-05-31', true)
+        ON CONFLICT (year_code) DO NOTHING;
+        """
+    )
+
+
+def _ensure_master_sheet_table(cur):
+    _ensure_default_fiscal_years(cur)
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS master_sheet_attachments (
+            id SERIAL PRIMARY KEY,
+            module VARCHAR(50) NOT NULL DEFAULT 'food',
+            fiscal_year_id INT NULL REFERENCES fiscal_years(id) ON DELETE SET NULL,
+            fiscal_year_code VARCHAR(20) NOT NULL DEFAULT '2026-2027',
+            title VARCHAR(255) NOT NULL DEFAULT '',
+            file_name VARCHAR(255) NOT NULL,
+            file_type VARCHAR(50) NOT NULL DEFAULT 'excel',
+            file_path TEXT NOT NULL,
+            file_size BIGINT DEFAULT 0,
+            mime_type VARCHAR(150) DEFAULT '',
+            is_link BOOLEAN DEFAULT FALSE,
+            notes TEXT DEFAULT '',
+            uploaded_by VARCHAR(100) DEFAULT 'User',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_master_sheet_mod_fy
+            ON master_sheet_attachments(module, fiscal_year_code, created_at DESC);
+        """
+    )
+
+
+class FiscalYearCreateRequest(BaseModel):
+    year_code: str
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+
+
+class MasterSheetLinkRequest(BaseModel):
+    module: str = "food"
+    fiscal_year_code: str = "2026-2027"
+    title: str = ""
+    url: str
+    notes: Optional[str] = ""
+    uploaded_by: Optional[str] = "User"
+
+
+def _fetch_fiscal_years_list(cur) -> List[Dict[str, Any]]:
+    _ensure_default_fiscal_years(cur)
+    cur.execute(
+        """
+        SELECT id, year_code, start_date, end_date, is_active
+        FROM fiscal_years
+        ORDER BY start_date ASC, year_code ASC, id ASC;
+        """
+    )
+    return [
+        {
+            "id": r[0],
+            "year_code": r[1],
+            "start_date": str(r[2]) if r[2] else None,
+            "end_date": str(r[3]) if r[3] else None,
+            "is_active": bool(r[4]),
+        }
+        for r in cur.fetchall()
+    ]
+
+
+@app.get("/api/fiscal-years")
+def get_fiscal_years():
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                years = _fetch_fiscal_years_list(cur)
+                conn.commit()
+                return {"status": "success", "years": years}
+        finally:
+            db.release_db_connection(conn)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/fiscal-years")
+def create_fiscal_year(req: FiscalYearCreateRequest):
+    code = (req.year_code or "").strip()
+    if not code or len(code) > 20:
+        raise HTTPException(status_code=400, detail="Valid fiscal year code is required (e.g. 2027-2028).")
+
+    start_d = (req.start_date or "").strip()
+    end_d = (req.end_date or "").strip()
+    if not start_d or not end_d:
+        m = re.match(r"^(\d{4})-(\d{4})$", code)
+        if not m:
+            raise HTTPException(status_code=400, detail="Provide start_date & end_date, or use YYYY-YYYY format (e.g. 2028-2029).")
+        y1, y2 = int(m.group(1)), int(m.group(2))
+        start_d = f"{y1:04d}-06-01"
+        end_d = f"{y2:04d}-05-31"
+
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_default_fiscal_years(cur)
+                cur.execute(
+                    """
+                    INSERT INTO fiscal_years (year_code, start_date, end_date, is_active)
+                    VALUES (%s, %s, %s, true)
+                    ON CONFLICT (year_code) DO UPDATE SET
+                        start_date = EXCLUDED.start_date,
+                        end_date = EXCLUDED.end_date,
+                        is_active = true
+                    RETURNING id, year_code, start_date, end_date, is_active;
+                    """,
+                    (code, start_d, end_d),
+                )
+                r = cur.fetchone()
+                conn.commit()
+                return {
+                    "status": "success",
+                    "year": {
+                        "id": r[0],
+                        "year_code": r[1],
+                        "start_date": str(r[2]),
+                        "end_date": str(r[3]),
+                        "is_active": bool(r[4]),
+                    },
+                }
+        finally:
+            db.release_db_connection(conn)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+
+def _resolve_or_create_fiscal_year_id(cur, year_code: str) -> Optional[int]:
+    clean_code = (year_code or "2026-2027").strip()[:20]
+    _ensure_default_fiscal_years(cur)
+    cur.execute("SELECT id FROM fiscal_years WHERE year_code = %s LIMIT 1;", (clean_code,))
+    found = cur.fetchone()
+    if found:
+        return found[0]
+    m = re.match(r"^(\d{4})-(\d{4})$", clean_code)
+    if m:
+        y1, y2 = int(m.group(1)), int(m.group(2))
+        cur.execute(
+            """
+            INSERT INTO fiscal_years (year_code, start_date, end_date, is_active)
+            VALUES (%s, %s, %s, true)
+            ON CONFLICT (year_code) DO NOTHING
+            RETURNING id;
+            """,
+            (clean_code, f"{y1:04d}-06-01", f"{y2:04d}-05-31"),
+        )
+        ins = cur.fetchone()
+        if ins:
+            return ins[0]
+        cur.execute("SELECT id FROM fiscal_years WHERE year_code = %s LIMIT 1;", (clean_code,))
+        again = cur.fetchone()
+        return again[0] if again else None
+    return None
+
+
+@app.get("/api/master-sheets")
+def get_master_sheets(module: str = "food", fiscal_year: Optional[str] = None):
+    """Fetches yearly/multi-year master sheets (uploads + links) for a module."""
+    try:
+        mod = (module or "food").strip().lower()
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_master_sheet_table(cur)
+                years = _fetch_fiscal_years_list(cur)
+
+                where_parts = ["module = %s"]
+                params: List[Any] = [mod]
+                fy_clean = (fiscal_year or "").strip()
+                if fy_clean and fy_clean.lower() != "all":
+                    where_parts.append("fiscal_year_code = %s")
+                    params.append(fy_clean)
+
+                cur.execute(
+                    f"""
+                    SELECT id, module, fiscal_year_id, fiscal_year_code, title, file_name, file_type,
+                           file_path, file_size, mime_type, is_link, COALESCE(notes, ''), uploaded_by, created_at
+                    FROM master_sheet_attachments
+                    WHERE {' AND '.join(where_parts)}
+                    ORDER BY created_at DESC, id DESC;
+                    """,
+                    tuple(params),
+                )
+                items = [
+                    {
+                        "id": r[0],
+                        "module": r[1],
+                        "fiscal_year_id": r[2],
+                        "fiscal_year_code": r[3],
+                        "title": r[4] or r[5],
+                        "file_name": r[5],
+                        "file_type": r[6],
+                        "file_path": r[7],
+                        "file_size": int(r[8] or 0),
+                        "mime_type": r[9] or "",
+                        "is_link": bool(r[10]),
+                        "notes": r[11] or "",
+                        "uploaded_by": r[12] or "User",
+                        "created_at": r[13].isoformat() if hasattr(r[13], "isoformat") else str(r[13]),
+                    }
+                    for r in cur.fetchall()
+                ]
+
+                cur.execute(
+                    """
+                    SELECT fiscal_year_code, COUNT(*)
+                    FROM master_sheet_attachments
+                    WHERE module = %s
+                    GROUP BY fiscal_year_code;
+                    """,
+                    (mod,),
+                )
+                summary = {str(r[0]): int(r[1]) for r in cur.fetchall()}
+                conn.commit()
+                return {
+                    "status": "success",
+                    "module": mod,
+                    "fiscal_year": fy_clean or "all",
+                    "years": years,
+                    "summary": summary,
+                    "total_count": len(items),
+                    "items": items,
+                }
+        finally:
+            db.release_db_connection(conn)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to fetch master sheets: {str(e)}")
+
+
+@app.post("/api/master-sheets/upload")
+async def upload_master_sheets(
+    files: List[UploadFile] = File(...),
+    module: str = Form("food"),
+    fiscal_year_code: str = Form("2026-2027"),
+    title: Optional[str] = Form(""),
+    notes: Optional[str] = Form(""),
+    uploaded_by: Optional[str] = Form("User"),
+):
+    mod = (module or "food").strip().lower()
+    fy_code = (fiscal_year_code or "2026-2027").strip()[:20]
+    safe_fy = re.sub(r"[^a-zA-Z0-9_-]", "_", fy_code)
+    safe_mod = re.sub(r"[^a-zA-Z0-9_-]", "_", mod)
+    target_dir = os.path.join(uploads_dir, "master_sheets", safe_mod, safe_fy)
+    os.makedirs(target_dir, exist_ok=True)
+
+    try:
+        created = []
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_master_sheet_table(cur)
+                fy_id = _resolve_or_create_fiscal_year_id(cur, fy_code)
+                for file in files:
+                    orig_name = file.filename or "master_sheet.xlsx"
+                    safe_name = re.sub(r"[^a-zA-Z0-9_.-]", "_", orig_name)
+                    unique_id = uuid.uuid4().hex[:10]
+                    saved_filename = f"{unique_id}_{safe_name}"
+                    dest_path = os.path.join(target_dir, saved_filename)
+                    rel_url = f"/uploads/master_sheets/{safe_mod}/{safe_fy}/{saved_filename}"
+
+                    content = await file.read()
+                    file_size = len(content)
+                    with open(dest_path, "wb") as fh:
+                        fh.write(content)
+
+                    ftype = _detect_file_type(orig_name, is_link=False)
+                    mime_type = file.content_type or mimetypes.guess_type(orig_name)[0] or "application/octet-stream"
+                    clean_title = (title or "").strip()
+                    rec_title = clean_title if (len(files) == 1 and clean_title) else (f"{clean_title} — {orig_name}" if clean_title else orig_name)
+
+                    cur.execute(
+                        """
+                        INSERT INTO master_sheet_attachments (
+                            module, fiscal_year_id, fiscal_year_code, title, file_name, file_type,
+                            file_path, file_size, mime_type, is_link, notes, uploaded_by
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, false, %s, %s)
+                        RETURNING id, created_at;
+                        """,
+                        (
+                            mod, fy_id, fy_code, rec_title, orig_name, ftype,
+                            rel_url, file_size, mime_type, (notes or "").strip(), (uploaded_by or "User").strip()
+                        ),
+                    )
+                    ins = cur.fetchone()
+                    created.append({
+                        "id": ins[0],
+                        "module": mod,
+                        "fiscal_year_id": fy_id,
+                        "fiscal_year_code": fy_code,
+                        "title": rec_title,
+                        "file_name": orig_name,
+                        "file_type": ftype,
+                        "file_path": rel_url,
+                        "file_size": file_size,
+                        "mime_type": mime_type,
+                        "is_link": False,
+                        "notes": (notes or "").strip(),
+                        "uploaded_by": (uploaded_by or "User").strip(),
+                        "created_at": ins[1].isoformat() if hasattr(ins[1], "isoformat") else str(ins[1]),
+                    })
+                conn.commit()
+            return {
+                "status": "success",
+                "message": f"Uploaded {len(created)} master sheet file(s) for FY {fy_code}",
+                "items": created,
+            }
+        finally:
+            db.release_db_connection(conn)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Master sheet upload failed: {str(e)}")
+
+
+@app.post("/api/master-sheets/link")
+def add_master_sheet_link(req: MasterSheetLinkRequest):
+    url = (req.url or "").strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="URL cannot be empty")
+    if not (url.startswith("http://") or url.startswith("https://")):
+        url = "https://" + url
+
+    mod = (req.module or "food").strip().lower()
+    fy_code = (req.fiscal_year_code or "2026-2027").strip()[:20]
+    title = (req.title or "").strip() or url
+    ftype = _detect_file_type(title, is_link=True, url=url)
+
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_master_sheet_table(cur)
+                fy_id = _resolve_or_create_fiscal_year_id(cur, fy_code)
+                cur.execute(
+                    """
+                    INSERT INTO master_sheet_attachments (
+                        module, fiscal_year_id, fiscal_year_code, title, file_name, file_type,
+                        file_path, file_size, mime_type, is_link, notes, uploaded_by
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, 0, 'text/uri-list', true, %s, %s)
+                    RETURNING id, created_at;
+                    """,
+                    (
+                        mod, fy_id, fy_code, title, title, ftype,
+                        url, (req.notes or "").strip(), (req.uploaded_by or "User").strip()
+                    ),
+                )
+                row = cur.fetchone()
+                conn.commit()
+                return {
+                    "status": "success",
+                    "message": f"Master sheet link added for FY {fy_code}",
+                    "item": {
+                        "id": row[0],
+                        "module": mod,
+                        "fiscal_year_id": fy_id,
+                        "fiscal_year_code": fy_code,
+                        "title": title,
+                        "file_name": title,
+                        "file_type": ftype,
+                        "file_path": url,
+                        "file_size": 0,
+                        "mime_type": "text/uri-list",
+                        "is_link": True,
+                        "notes": (req.notes or "").strip(),
+                        "uploaded_by": (req.uploaded_by or "User").strip(),
+                        "created_at": row[1].isoformat() if hasattr(row[1], "isoformat") else str(row[1]),
+                    },
+                }
+        finally:
+            db.release_db_connection(conn)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to attach master sheet link: {str(e)}")
+
+
+@app.delete("/api/master-sheets/{item_id}")
+def delete_master_sheet(item_id: int):
+    try:
+        row = db.execute_query(
+            "SELECT id, file_path, is_link FROM master_sheet_attachments WHERE id = %s;",
+            (item_id,),
+            fetch_all=False,
+        )
+        if not row:
+            raise HTTPException(status_code=404, detail="Master sheet not found")
+        if not row.get("is_link"):
+            local_file = _resolve_uploaded_file_path(row.get("file_path") or "")
+            if local_file and os.path.exists(local_file):
+                try:
+                    os.remove(local_file)
+                except Exception as fe:
+                    print(f"[MasterSheet Delete Notice] Could not remove {local_file}: {fe}")
+        db.execute_commit("DELETE FROM master_sheet_attachments WHERE id = %s;", (item_id,))
+        return {"status": "success", "message": "Master sheet removed", "deleted_id": item_id}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to delete master sheet: {str(e)}")
+
+
+def _resolve_master_sheet_file(item_id: int):
+    row = db.execute_query(
+        "SELECT id, title, file_name, file_type, file_path, mime_type, is_link FROM master_sheet_attachments WHERE id = %s;",
+        (item_id,),
+        fetch_all=False,
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Master sheet not found")
+    if row.get("is_link"):
+        raise HTTPException(status_code=400, detail="Master sheet is an external link, not a local file")
+    local_file = _resolve_uploaded_file_path(row.get("file_path") or "")
+    if not local_file:
+        raise HTTPException(status_code=400, detail="Master sheet is not stored locally")
+    if not os.path.exists(local_file):
+        raise HTTPException(status_code=404, detail="Physical master sheet file not found on server")
+    mime_type = row.get("mime_type") or mimetypes.guess_type(row.get("file_name") or os.path.basename(local_file))[0] or "application/octet-stream"
+    return row, local_file, mime_type
+
+
+@app.get("/api/master-sheets/{item_id}/download")
+def download_master_sheet(item_id: int):
+    row, local_file, mime_type = _resolve_master_sheet_file(item_id)
+    return FileResponse(
+        path=local_file,
+        filename=row.get("file_name") or os.path.basename(local_file),
+        media_type=mime_type,
+        content_disposition_type="attachment",
+    )
+
+
+@app.get("/api/master-sheets/{item_id}/view")
+def view_master_sheet(item_id: int):
+    row, local_file, mime_type = _resolve_master_sheet_file(item_id)
+    return FileResponse(
+        path=local_file,
+        media_type=mime_type,
+        content_disposition_type="inline",
+    )
+
+
+@app.get("/api/master-sheets/{item_id}/preview")
+def preview_master_sheet(item_id: int):
+    row = db.execute_query(
+        "SELECT id, title, file_name, file_type, file_path, is_link FROM master_sheet_attachments WHERE id = %s;",
+        (item_id,),
+        fetch_all=False,
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Master sheet not found")
+    return _build_record_preview_payload(
+        row,
+        view_url=f"/api/master-sheets/{item_id}/view",
+        download_url=f"/api/master-sheets/{item_id}/download",
+    )
 
 
 # ==============================================================================
@@ -8730,8 +9531,35 @@ def _check_purchase_team_permission(cur, user_id: Optional[int], team: str):
         raise HTTPException(status_code=403, detail=f"Access restricted for Purchase Team {team} ({page_id})")
 
 
+def _build_blank_summary1_template(period_id: int, page_no: int, team: str) -> List[Dict[str, Any]]:
+    return [
+        {
+            "id": None,
+            "period_id": period_id,
+            "page_no": page_no,
+            "team": team,
+            "summary_name": "Summary 1",
+            "row_order": r_ord,
+            "s_no": s_no,
+            "description": desc,
+            "qty_value": "",
+            "uom": uom,
+            "remarks": "",
+            "updated_by": "",
+            "updated_at": None,
+            "is_template": True,
+        }
+        for r_ord, s_no, desc, _qty_val, uom, _rem in PURCHASE_SUMMARY1_DEFAULTS
+    ]
+
+
 @app.get("/api/purchase/summary1")
-def get_purchase_summary1(period_id: Optional[int] = None, page_no: int = 1, team: str = "all"):
+def get_purchase_summary1(
+    period_id: Optional[int] = None,
+    page_no: int = 1,
+    team: str = "all",
+    include_template: bool = False,
+):
     try:
         conn = db.get_db_connection()
         try:
@@ -8758,16 +9586,16 @@ def get_purchase_summary1(period_id: Optional[int] = None, page_no: int = 1, tea
                     for r in cur.fetchall()
                 ]
 
-                target_pid = periods[-1]["id"] if (period_id is None and periods) else period_id
+                valid_pids = {p["id"] for p in periods}
+                target_pid = period_id if (period_id is not None and period_id in valid_pids) else (periods[-1]["id"] if periods else None)
 
                 rows = []
                 previous_period = None
                 previous_rows = []
                 if target_pid is not None:
-                    seed_team = "A" if norm_team == "all" else norm_team
-                    _seed_purchase_period_from_last_month(cur, target_pid, page_no=page_no, team=seed_team)
-                    conn.commit()
                     rows = _fetch_purchase_summary_rows(cur, target_pid, page_no, team=norm_team)
+                    if not rows and include_template:
+                        rows = _build_blank_summary1_template(target_pid, page_no, norm_team)
                     previous_period = _get_prev_purchase_period(cur, target_pid)
                     if previous_period:
                         previous_rows = _fetch_purchase_summary_rows(cur, previous_period["id"], page_no, team=norm_team)
@@ -8804,10 +9632,10 @@ def save_purchase_summary1(req: PurchaseSummarySaveRequest):
                 _ensure_purchase_tables(cur)
                 norm_team = _normalize_purchase_team(req.team, allow_all=False)
                 _check_purchase_team_permission(cur, req.user_id, norm_team)
-                cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s;", (req.period_id,))
+                cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s AND module = 'purchase';", (req.period_id,))
                 pr = cur.fetchone()
                 if not pr:
-                    raise HTTPException(status_code=404, detail="Billing period not found")
+                    raise HTTPException(status_code=404, detail="Purchase billing period not found")
                 if pr[0]:
                     raise HTTPException(status_code=403, detail="This billing period is locked.")
 
@@ -8849,6 +9677,7 @@ def save_purchase_summary1(req: PurchaseSummarySaveRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+
 @app.post("/api/purchase/summary1/copy-last-month")
 def copy_purchase_last_month(req: PurchaseCopyLastMonthRequest):
     try:
@@ -8858,10 +9687,10 @@ def copy_purchase_last_month(req: PurchaseCopyLastMonthRequest):
                 _ensure_purchase_tables(cur)
                 norm_team = _normalize_purchase_team(req.team, allow_all=False)
                 _check_purchase_team_permission(cur, req.user_id, norm_team)
-                cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s;", (req.period_id,))
+                cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s AND module = 'purchase';", (req.period_id,))
                 pr = cur.fetchone()
                 if not pr:
-                    raise HTTPException(status_code=404, detail="Billing period not found")
+                    raise HTTPException(status_code=404, detail="Purchase billing period not found")
                 if pr[0]:
                     raise HTTPException(status_code=403, detail="This billing period is locked.")
 
@@ -8889,6 +9718,7 @@ def copy_purchase_last_month(req: PurchaseCopyLastMonthRequest):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 
 # ==============================================================================
@@ -9190,8 +10020,31 @@ class PurchaseSummary2SaveRequest(BaseModel):
     updated_by: Optional[str] = ""
 
 
+def _build_blank_summary2_template(period_id: int, team: str) -> List[Dict[str, Any]]:
+    return [
+        {
+            "id": None,
+            "period_id": period_id,
+            "team": team,
+            "row_order": r_ord,
+            "sl": sl,
+            "department": dept,
+            "po_count": 0.0,
+            "po_value_lakh": 0.0,
+            "updated_by": "",
+            "updated_at": None,
+            "is_template": True,
+        }
+        for r_ord, sl, dept, _po_cnt, _po_val in PURCHASE_SUMMARY2_DEFAULTS
+    ]
+
+
 @app.get("/api/purchase/summary2")
-def get_purchase_summary2(period_id: Optional[int] = None, team: str = "all"):
+def get_purchase_summary2(
+    period_id: Optional[int] = None,
+    team: str = "all",
+    include_template: bool = False,
+):
     try:
         conn = db.get_db_connection()
         try:
@@ -9218,15 +10071,15 @@ def get_purchase_summary2(period_id: Optional[int] = None, team: str = "all"):
                     for r in cur.fetchall()
                 ]
 
-                target_pid = periods[-1]["id"] if (period_id is None and periods) else period_id
+                valid_pids = {p["id"] for p in periods}
+                target_pid = period_id if (period_id is not None and period_id in valid_pids) else (periods[-1]["id"] if periods else None)
                 rows = []
                 previous_period = None
                 previous_rows = []
                 if target_pid is not None:
-                    seed_team = "A" if norm_team == "all" else norm_team
-                    _seed_purchase_summary2_from_last_month(cur, target_pid, team=seed_team)
-                    conn.commit()
                     rows = _fetch_purchase_summary2_rows(cur, target_pid, team=norm_team)
+                    if not rows and include_template:
+                        rows = _build_blank_summary2_template(target_pid, norm_team)
                     previous_period = _get_prev_purchase_period(cur, target_pid)
                     if previous_period:
                         previous_rows = _fetch_purchase_summary2_rows(cur, previous_period["id"], team=norm_team)
@@ -9270,10 +10123,10 @@ def save_purchase_summary2(req: PurchaseSummary2SaveRequest):
                 _ensure_purchase_summary2_table(cur)
                 norm_team = _normalize_purchase_team(req.team, allow_all=False)
                 _check_purchase_team_permission(cur, req.user_id, norm_team)
-                cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s;", (req.period_id,))
+                cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s AND module = 'purchase';", (req.period_id,))
                 pr = cur.fetchone()
                 if not pr:
-                    raise HTTPException(status_code=404, detail="Billing period not found")
+                    raise HTTPException(status_code=404, detail="Purchase billing period not found")
                 if pr[0]:
                     raise HTTPException(status_code=403, detail="This billing period is locked.")
 
@@ -9312,6 +10165,7 @@ def save_purchase_summary2(req: PurchaseSummary2SaveRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+
 @app.post("/api/purchase/summary2/copy-last-month")
 def copy_purchase_summary2_last_month(req: PurchaseCopyLastMonthRequest):
     try:
@@ -9321,10 +10175,10 @@ def copy_purchase_summary2_last_month(req: PurchaseCopyLastMonthRequest):
                 _ensure_purchase_summary2_table(cur)
                 norm_team = _normalize_purchase_team(req.team, allow_all=False)
                 _check_purchase_team_permission(cur, req.user_id, norm_team)
-                cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s;", (req.period_id,))
+                cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s AND module = 'purchase';", (req.period_id,))
                 pr = cur.fetchone()
                 if not pr:
-                    raise HTTPException(status_code=404, detail="Billing period not found")
+                    raise HTTPException(status_code=404, detail="Purchase billing period not found")
                 if pr[0]:
                     raise HTTPException(status_code=403, detail="This billing period is locked.")
 
@@ -9352,6 +10206,7 @@ def copy_purchase_summary2_last_month(req: PurchaseCopyLastMonthRequest):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 
 # ==============================================================================
@@ -9802,6 +10657,7 @@ def get_cctv_camera_status(period_id: Optional[int] = None):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+
 @app.post("/api/cctv/camera-status/save")
 def save_cctv_camera_status(req: CctvCameraStatusSaveRequest):
     from datetime import date as dt_date
@@ -9902,6 +10758,7 @@ def save_cctv_camera_status(req: CctvCameraStatusSaveRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+
 @app.post("/api/cctv/camera-status/daily-entry/save")
 def save_cctv_camera_daily_entry(req: CctvCameraDayEntrySaveRequest):
     from datetime import date as dt_date
@@ -9975,6 +10832,691 @@ def save_cctv_camera_daily_entry(req: CctvCameraDayEntrySaveRequest):
                     "status": "ok",
                     "message": f"Saved day-by-day camera status for {target_date.isoformat()}",
                     **payload,
+                }
+        finally:
+            db.release_db_connection(conn)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# ==============================================================================
+# ASSET AUDIT & VERIFICATION (MASTER DATA, MONTHLY ENTRY & MULTI-CHART DASHBOARD)
+# ==============================================================================
+
+ASSET_AUDIT_SECTIONS = [
+    {
+        "key": "category_summary",
+        "title": "Asset Category Summary",
+        "subtitle": "Total catalogued campus assets across major categories",
+        "col1": "Asset Category",
+        "col2": "",
+        "value_label": "Total Assets",
+        "total_label": "Total Assets",
+    },
+    {
+        "key": "it_office_dept",
+        "title": "Department / Company Assets (IT Office)",
+        "subtitle": "IT Office company-wise & building asset counts",
+        "col1": "Department / Company",
+        "col2": "Location",
+        "value_label": "Asset Count",
+        "total_label": "Total IT Office Assets",
+    },
+    {
+        "key": "main_store_code",
+        "title": "Main Store – Asset Code Processing",
+        "subtitle": "New purchase asset code generation & covered bill categories",
+        "col1": "Particulars",
+        "col2": "New Purchase Bills Categories",
+        "value_label": "Total Asset Codes Created",
+        "total_label": "Total Asset Codes Created",
+    },
+    {
+        "key": "tenant_master_entry",
+        "title": "Physical Asset Audited Tenant Master Entry Report",
+        "subtitle": "Audited tenant & location physical asset entries",
+        "col1": "Location / Department",
+        "col2": "",
+        "value_label": "Assets Entered",
+        "total_label": "Total Assets Entered",
+    },
+    {
+        "key": "sticker_work",
+        "title": "Asset Sticker Work – Summary Report",
+        "subtitle": "Block & store physical asset sticker tagging completion",
+        "col1": "Location / Department",
+        "col2": "Work Details",
+        "value_label": "Asset Stickers",
+        "total_label": "Total Asset Sticker Work Completed",
+    },
+]
+
+ASSET_AUDIT_SECTION_KEYS = [s["key"] for s in ASSET_AUDIT_SECTIONS]
+
+
+def _ensure_asset_audit_tables(cur):
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS asset_audit_master_items (
+            id SERIAL PRIMARY KEY,
+            section_key VARCHAR(60) NOT NULL,
+            row_order INT NOT NULL DEFAULT 1,
+            s_no VARCHAR(20) NOT NULL DEFAULT '',
+            label_primary VARCHAR(200) NOT NULL DEFAULT '',
+            label_secondary VARCHAR(200) NOT NULL DEFAULT '',
+            row_kind VARCHAR(40) NOT NULL DEFAULT 'count',
+            default_value NUMERIC(14, 2) NOT NULL DEFAULT 0,
+            default_text TEXT NOT NULL DEFAULT '',
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_asset_audit_master_sec
+            ON asset_audit_master_items(section_key, row_order, id);
+
+        CREATE TABLE IF NOT EXISTS asset_audit_entries (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            section_key VARCHAR(60) NOT NULL,
+            row_order INT NOT NULL DEFAULT 1,
+            s_no VARCHAR(20) NOT NULL DEFAULT '',
+            label_primary VARCHAR(200) NOT NULL DEFAULT '',
+            label_secondary VARCHAR(200) NOT NULL DEFAULT '',
+            row_kind VARCHAR(40) NOT NULL DEFAULT 'count',
+            count_value NUMERIC(14, 2) NOT NULL DEFAULT 0,
+            details_text TEXT NOT NULL DEFAULT '',
+            updated_by VARCHAR(100) DEFAULT '',
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_asset_audit_entries_period_sec
+            ON asset_audit_entries(period_id, section_key, row_order, id);
+        """
+    )
+
+
+def _fetch_asset_audit_periods(cur) -> List[Dict[str, Any]]:
+    cur.execute(
+        """
+        SELECT id, period_code, period_label, start_date, end_date, is_closed
+        FROM billing_periods
+        WHERE module = 'asset_audit'
+        ORDER BY start_date ASC, id ASC;
+        """
+    )
+    return [
+        {
+            "id": r[0],
+            "period_code": r[1],
+            "period_label": r[2],
+            "start_date": str(r[3]) if r[3] else None,
+            "end_date": str(r[4]) if r[4] else None,
+            "is_closed": bool(r[5]),
+        }
+        for r in cur.fetchall()
+    ]
+
+
+def _get_prev_asset_audit_period(cur, period_id: int):
+    cur.execute("SELECT id, start_date FROM billing_periods WHERE id = %s AND module = 'asset_audit';", (period_id,))
+    curr = cur.fetchone()
+    if not curr:
+        return None
+    curr_id, curr_start = curr[0], curr[1]
+    cur.execute(
+        """
+        SELECT id, period_code, period_label, start_date
+        FROM billing_periods
+        WHERE module = 'asset_audit'
+          AND id <> %s
+          AND (start_date < %s OR (start_date = %s AND id < %s))
+        ORDER BY start_date DESC, id DESC
+        LIMIT 1;
+        """,
+        (curr_id, curr_start, curr_start, curr_id),
+    )
+    prev = cur.fetchone()
+    if not prev:
+        return None
+    return {"id": prev[0], "period_code": prev[1], "period_label": prev[2]}
+
+
+def _fetch_asset_audit_master_rows(cur, section_key: Optional[str] = None, active_only: bool = False) -> List[Dict[str, Any]]:
+    where = []
+    params: List[Any] = []
+    if section_key and section_key != "all":
+        where.append("section_key = %s")
+        params.append(section_key)
+    if active_only:
+        where.append("COALESCE(is_active, TRUE) = TRUE")
+    where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+    cur.execute(
+        f"""
+        SELECT id, section_key, row_order, s_no, label_primary, label_secondary,
+               row_kind, default_value, default_text, COALESCE(is_active, TRUE), updated_at
+        FROM asset_audit_master_items
+        {where_sql}
+        ORDER BY section_key ASC, row_order ASC, id ASC;
+        """,
+        tuple(params),
+    )
+    return [
+        {
+            "id": r[0],
+            "section_key": r[1],
+            "row_order": r[2],
+            "s_no": r[3] or "",
+            "label_primary": r[4] or "",
+            "label_secondary": r[5] or "",
+            "row_kind": r[6] or "count",
+            "default_value": float(r[7] or 0),
+            "default_text": r[8] or "",
+            "is_active": bool(r[9]),
+            "updated_at": r[10].isoformat() if hasattr(r[10], "isoformat") else str(r[10]),
+        }
+        for r in cur.fetchall()
+    ]
+
+
+def _group_asset_audit_rows_by_section(rows: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    grouped: Dict[str, List[Dict[str, Any]]] = {k: [] for k in ASSET_AUDIT_SECTION_KEYS}
+    for r in rows:
+        sec = r.get("section_key")
+        if sec not in grouped:
+            grouped[sec] = []
+        grouped[sec].append(r)
+    return grouped
+
+
+def _fetch_asset_audit_entries_for_period(cur, period_id: int) -> List[Dict[str, Any]]:
+    cur.execute(
+        """
+        SELECT id, period_id, section_key, row_order, s_no, label_primary, label_secondary,
+               row_kind, count_value, details_text, updated_by, updated_at
+        FROM asset_audit_entries
+        WHERE period_id = %s
+        ORDER BY section_key ASC, row_order ASC, id ASC;
+        """,
+        (period_id,),
+    )
+    return [
+        {
+            "id": r[0],
+            "period_id": r[1],
+            "section_key": r[2],
+            "row_order": r[3],
+            "s_no": r[4] or "",
+            "label_primary": r[5] or "",
+            "label_secondary": r[6] or "",
+            "row_kind": r[7] or "count",
+            "count_value": float(r[8] or 0),
+            "details_text": r[9] or "",
+            "updated_by": r[10] or "",
+            "updated_at": r[11].isoformat() if hasattr(r[11], "isoformat") else str(r[11]),
+            "is_template": False,
+        }
+        for r in cur.fetchall()
+    ]
+
+
+def _compute_asset_audit_kpis(grouped: Dict[str, List[Dict[str, Any]]]) -> Dict[str, Any]:
+    def sum_sec(key: str, kind_filter: Optional[str] = "count") -> float:
+        total = 0.0
+        for row in grouped.get(key, []):
+            if kind_filter and row.get("row_kind") != kind_filter:
+                continue
+            total += float(row.get("count_value") or 0)
+        return round(total, 2)
+
+    cat_total = sum_sec("category_summary")
+    it_total = sum_sec("it_office_dept")
+    store_rows = grouped.get("main_store_code", [])
+    store_codes = 0.0
+    bill_categories = []
+    for sr in store_rows:
+        if sr.get("row_kind") == "total_codes":
+            store_codes += float(sr.get("count_value") or 0)
+        elif sr.get("row_kind") == "bill_category":
+            bill_categories.append(sr.get("label_primary"))
+    if store_codes == 0:
+        store_codes = sum_sec("main_store_code", "bill_category")
+
+    tenant_total = sum_sec("tenant_master_entry")
+    sticker_total = sum_sec("sticker_work")
+
+    return {
+        "total_assets": cat_total,
+        "category_count": len(grouped.get("category_summary", [])),
+        "it_office_total": it_total,
+        "it_office_companies": len(grouped.get("it_office_dept", [])),
+        "main_store_codes": round(store_codes, 2),
+        "main_store_categories_count": len(bill_categories),
+        "tenant_entered_total": tenant_total,
+        "tenant_locations_count": len(grouped.get("tenant_master_entry", [])),
+        "sticker_work_total": sticker_total,
+        "sticker_sites_count": len(grouped.get("sticker_work", [])),
+    }
+
+
+class AssetAuditMasterItemIn(BaseModel):
+    section_key: str
+    row_order: int = 1
+    s_no: str = ""
+    label_primary: str
+    label_secondary: str = ""
+    row_kind: str = "count"
+    default_value: float = 0.0
+    default_text: str = ""
+    is_active: bool = True
+
+
+class AssetAuditEntryRowIn(BaseModel):
+    row_order: Optional[int] = None
+    s_no: str = ""
+    label_primary: str = ""
+    label_secondary: str = ""
+    row_kind: str = "count"
+    count_value: float = 0.0
+    details_text: str = ""
+
+
+class AssetAuditSaveRequest(BaseModel):
+    period_id: int
+    section_key: Optional[str] = None
+    rows: Optional[List[AssetAuditEntryRowIn]] = None
+    entries_by_section: Optional[Dict[str, List[AssetAuditEntryRowIn]]] = None
+    updated_by: Optional[str] = ""
+
+
+class AssetAuditPeriodActionRequest(BaseModel):
+    period_id: int
+    use_defaults: bool = False
+    updated_by: Optional[str] = ""
+
+
+@app.get("/api/asset-audit/master")
+def get_asset_audit_master(section_key: Optional[str] = None):
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_asset_audit_tables(cur)
+                conn.commit()
+                rows = _fetch_asset_audit_master_rows(cur, section_key=section_key, active_only=False)
+                all_rows = rows if (not section_key or section_key == "all") else _fetch_asset_audit_master_rows(cur, section_key=None, active_only=False)
+                return {
+                    "status": "success",
+                    "sections": ASSET_AUDIT_SECTIONS,
+                    "items": rows,
+                    "items_by_section": _group_asset_audit_rows_by_section(all_rows),
+                }
+        finally:
+            db.release_db_connection(conn)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/asset-audit/master")
+def create_asset_audit_master(req: AssetAuditMasterItemIn):
+    if req.section_key not in ASSET_AUDIT_SECTION_KEYS:
+        raise HTTPException(status_code=400, detail=f"Invalid section_key: {req.section_key}")
+    if not (req.label_primary or "").strip():
+        raise HTTPException(status_code=400, detail="label_primary is required")
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_asset_audit_tables(cur)
+                cur.execute(
+                    """
+                    INSERT INTO asset_audit_master_items (
+                        section_key, row_order, s_no, label_primary, label_secondary,
+                        row_kind, default_value, default_text, is_active, updated_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                    RETURNING id;
+                    """,
+                    (
+                        req.section_key,
+                        int(req.row_order or 1),
+                        (req.s_no or "").strip(),
+                        req.label_primary.strip(),
+                        (req.label_secondary or "").strip(),
+                        (req.row_kind or "count").strip(),
+                        float(req.default_value or 0.0),
+                        (req.default_text or "").strip(),
+                        bool(req.is_active),
+                    ),
+                )
+                new_id = cur.fetchone()[0]
+                conn.commit()
+                rows = _fetch_asset_audit_master_rows(cur, section_key=req.section_key)
+                return {"status": "success", "id": new_id, "items": rows}
+        finally:
+            db.release_db_connection(conn)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.put("/api/asset-audit/master/{item_id}")
+def update_asset_audit_master(item_id: int, req: AssetAuditMasterItemIn):
+    if req.section_key not in ASSET_AUDIT_SECTION_KEYS:
+        raise HTTPException(status_code=400, detail=f"Invalid section_key: {req.section_key}")
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_asset_audit_tables(cur)
+                cur.execute(
+                    """
+                    UPDATE asset_audit_master_items
+                    SET section_key = %s,
+                        row_order = %s,
+                        s_no = %s,
+                        label_primary = %s,
+                        label_secondary = %s,
+                        row_kind = %s,
+                        default_value = %s,
+                        default_text = %s,
+                        is_active = %s,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = %s
+                    RETURNING id;
+                    """,
+                    (
+                        req.section_key,
+                        int(req.row_order or 1),
+                        (req.s_no or "").strip(),
+                        (req.label_primary or "").strip(),
+                        (req.label_secondary or "").strip(),
+                        (req.row_kind or "count").strip(),
+                        float(req.default_value or 0.0),
+                        (req.default_text or "").strip(),
+                        bool(req.is_active),
+                        item_id,
+                    ),
+                )
+                upd = cur.fetchone()
+                if not upd:
+                    raise HTTPException(status_code=404, detail="Asset Audit master item not found")
+                conn.commit()
+                return {"status": "success", "id": item_id}
+        finally:
+            db.release_db_connection(conn)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.delete("/api/asset-audit/master/{item_id}")
+def delete_asset_audit_master(item_id: int):
+    try:
+        deleted = db.execute_commit("DELETE FROM asset_audit_master_items WHERE id = %s;", (item_id,))
+        if deleted == 0:
+            raise HTTPException(status_code=404, detail="Asset Audit master item not found")
+        return {"status": "success", "deleted_id": item_id}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/asset-audit/entries")
+def get_asset_audit_entries(period_id: Optional[int] = None, include_template: bool = False):
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_asset_audit_tables(cur)
+                periods = _fetch_asset_audit_periods(cur)
+                valid_pids = {p["id"] for p in periods}
+                target_pid = period_id if (period_id is not None and period_id in valid_pids) else (periods[-1]["id"] if periods else None)
+
+                raw_rows: List[Dict[str, Any]] = []
+                previous_period = None
+                prev_raw_rows: List[Dict[str, Any]] = []
+
+                if target_pid is not None:
+                    raw_rows = _fetch_asset_audit_entries_for_period(cur, target_pid)
+                    if not raw_rows and include_template:
+                        master_rows = _fetch_asset_audit_master_rows(cur, active_only=True)
+                        raw_rows = [
+                            {
+                                "id": None,
+                                "period_id": target_pid,
+                                "section_key": m["section_key"],
+                                "row_order": m["row_order"],
+                                "s_no": m["s_no"],
+                                "label_primary": m["label_primary"],
+                                "label_secondary": m["label_secondary"],
+                                "row_kind": m["row_kind"],
+                                "count_value": 0.0,
+                                "details_text": m["default_text"] if m["row_kind"] == "meta" else "",
+                                "updated_by": "",
+                                "updated_at": None,
+                                "is_template": True,
+                            }
+                            for m in master_rows
+                        ]
+                    previous_period = _get_prev_asset_audit_period(cur, target_pid)
+                    if previous_period:
+                        prev_raw_rows = _fetch_asset_audit_entries_for_period(cur, previous_period["id"])
+
+                entries_by_section = _group_asset_audit_rows_by_section(raw_rows)
+                previous_entries_by_section = _group_asset_audit_rows_by_section(prev_raw_rows)
+
+                all_entries_by_period = {}
+                if period_id is None and periods:
+                    for p in periods:
+                        p_rows = _fetch_asset_audit_entries_for_period(cur, p["id"])
+                        all_entries_by_period[str(p["id"])] = _group_asset_audit_rows_by_section(p_rows)
+
+                conn.commit()
+                return {
+                    "status": "success",
+                    "period_id": target_pid,
+                    "periods": periods,
+                    "previous_period": previous_period,
+                    "sections": ASSET_AUDIT_SECTIONS,
+                    "entries_by_section": entries_by_section,
+                    "previous_entries_by_section": previous_entries_by_section,
+                    "all_entries_by_period": all_entries_by_period,
+                    "has_data": len([r for r in raw_rows if not r.get("is_template")]) > 0,
+                    "kpis": _compute_asset_audit_kpis(entries_by_section),
+                }
+        finally:
+            db.release_db_connection(conn)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/asset-audit/entries/save")
+def save_asset_audit_entries(req: AssetAuditSaveRequest):
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_asset_audit_tables(cur)
+                cur.execute(
+                    "SELECT is_closed FROM billing_periods WHERE id = %s AND module = 'asset_audit';",
+                    (req.period_id,),
+                )
+                pr = cur.fetchone()
+                if not pr:
+                    raise HTTPException(status_code=404, detail="Asset Audit billing period not found")
+                if pr[0]:
+                    raise HTTPException(status_code=403, detail="This billing period is locked.")
+
+                sections_payload: Dict[str, List[AssetAuditEntryRowIn]] = {}
+                if req.entries_by_section:
+                    sections_payload = req.entries_by_section
+                elif req.section_key and req.rows is not None:
+                    sections_payload = {req.section_key: req.rows}
+                else:
+                    raise HTTPException(status_code=400, detail="entries_by_section or (section_key + rows) is required")
+
+                upd_by = (req.updated_by or "").strip()
+                for sec_key, sec_rows in sections_payload.items():
+                    if sec_key not in ASSET_AUDIT_SECTION_KEYS:
+                        raise HTTPException(status_code=400, detail=f"Invalid section_key: {sec_key}")
+                    cur.execute(
+                        "DELETE FROM asset_audit_entries WHERE period_id = %s AND section_key = %s;",
+                        (req.period_id, sec_key),
+                    )
+                    for idx, row in enumerate(sec_rows, start=1):
+                        cur.execute(
+                            """
+                            INSERT INTO asset_audit_entries (
+                                period_id, section_key, row_order, s_no, label_primary, label_secondary,
+                                row_kind, count_value, details_text, updated_by, updated_at
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP);
+                            """,
+                            (
+                                req.period_id,
+                                sec_key,
+                                int(row.row_order or idx),
+                                (row.s_no or "").strip(),
+                                (row.label_primary or "").strip(),
+                                (row.label_secondary or "").strip(),
+                                (row.row_kind or "count").strip(),
+                                float(row.count_value or 0.0),
+                                (row.details_text or "").strip(),
+                                upd_by,
+                            ),
+                        )
+
+                conn.commit()
+                saved_rows = _fetch_asset_audit_entries_for_period(cur, req.period_id)
+                grouped = _group_asset_audit_rows_by_section(saved_rows)
+                return {
+                    "status": "success",
+                    "message": "Asset Audit entries saved successfully.",
+                    "entries_by_section": grouped,
+                    "kpis": _compute_asset_audit_kpis(grouped),
+                }
+        finally:
+            db.release_db_connection(conn)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/asset-audit/entries/load-master")
+def load_asset_audit_entries_from_master(req: AssetAuditPeriodActionRequest):
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_asset_audit_tables(cur)
+                cur.execute(
+                    "SELECT is_closed FROM billing_periods WHERE id = %s AND module = 'asset_audit';",
+                    (req.period_id,),
+                )
+                pr = cur.fetchone()
+                if not pr:
+                    raise HTTPException(status_code=404, detail="Asset Audit billing period not found")
+                if pr[0]:
+                    raise HTTPException(status_code=403, detail="This billing period is locked.")
+
+                master_rows = _fetch_asset_audit_master_rows(cur, active_only=True)
+                cur.execute("DELETE FROM asset_audit_entries WHERE period_id = %s;", (req.period_id,))
+                upd_by = (req.updated_by or "loaded_master").strip()
+                for m in master_rows:
+                    val = float(m["default_value"] or 0) if req.use_defaults else 0.0
+                    txt = m["default_text"] if (req.use_defaults or m["row_kind"] in ("meta", "bill_category")) else ""
+                    cur.execute(
+                        """
+                        INSERT INTO asset_audit_entries (
+                            period_id, section_key, row_order, s_no, label_primary, label_secondary,
+                            row_kind, count_value, details_text, updated_by, updated_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP);
+                        """,
+                        (
+                            req.period_id,
+                            m["section_key"],
+                            m["row_order"],
+                            m["s_no"],
+                            m["label_primary"],
+                            m["label_secondary"],
+                            m["row_kind"],
+                            val,
+                            txt,
+                            upd_by,
+                        ),
+                    )
+                conn.commit()
+                saved_rows = _fetch_asset_audit_entries_for_period(cur, req.period_id)
+                grouped = _group_asset_audit_rows_by_section(saved_rows)
+                return {
+                    "status": "success",
+                    "message": "Loaded Asset Audit Master rows into active month.",
+                    "entries_by_section": grouped,
+                    "kpis": _compute_asset_audit_kpis(grouped),
+                }
+        finally:
+            db.release_db_connection(conn)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/asset-audit/entries/copy-last-month")
+def copy_asset_audit_last_month(req: AssetAuditPeriodActionRequest):
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_asset_audit_tables(cur)
+                cur.execute(
+                    "SELECT is_closed FROM billing_periods WHERE id = %s AND module = 'asset_audit';",
+                    (req.period_id,),
+                )
+                pr = cur.fetchone()
+                if not pr:
+                    raise HTTPException(status_code=404, detail="Asset Audit billing period not found")
+                if pr[0]:
+                    raise HTTPException(status_code=403, detail="This billing period is locked.")
+
+                prev = _get_prev_asset_audit_period(cur, req.period_id)
+                if not prev:
+                    raise HTTPException(status_code=404, detail="No previous Asset Audit month found to copy from")
+
+                prev_rows = _fetch_asset_audit_entries_for_period(cur, prev["id"])
+                if not prev_rows:
+                    raise HTTPException(status_code=404, detail=f"No Asset Audit entries found in {prev['period_label']}")
+
+                cur.execute("DELETE FROM asset_audit_entries WHERE period_id = %s;", (req.period_id,))
+                cur.execute(
+                    """
+                    INSERT INTO asset_audit_entries (
+                        period_id, section_key, row_order, s_no, label_primary, label_secondary,
+                        row_kind, count_value, details_text, updated_by, updated_at
+                    )
+                    SELECT %s, section_key, row_order, s_no, label_primary, label_secondary,
+                           row_kind, count_value, details_text, %s, CURRENT_TIMESTAMP
+                    FROM asset_audit_entries
+                    WHERE period_id = %s
+                    ORDER BY section_key, row_order ASC, id ASC;
+                    """,
+                    (req.period_id, (req.updated_by or "copied_last_month").strip(), prev["id"]),
+                )
+                conn.commit()
+                saved_rows = _fetch_asset_audit_entries_for_period(cur, req.period_id)
+                grouped = _group_asset_audit_rows_by_section(saved_rows)
+                return {
+                    "status": "success",
+                    "message": f"Copied Asset Audit entries from {prev['period_label']}",
+                    "previous_period": prev,
+                    "entries_by_section": grouped,
+                    "kpis": _compute_asset_audit_kpis(grouped),
                 }
         finally:
             db.release_db_connection(conn)

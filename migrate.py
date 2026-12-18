@@ -1143,6 +1143,42 @@ MIGRATION_STEPS = [
         CREATE INDEX IF NOT EXISTS idx_asset_audit_entries_period_sec
             ON asset_audit_entries(period_id, section_key, row_order, id);
         """
+    ),
+    (
+        "Food Feedback Score & Fortnight Trend Tables",
+        """
+        CREATE TABLE IF NOT EXISTS food_feedback_summaries (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL UNIQUE REFERENCES billing_periods(id) ON DELETE CASCADE,
+            half1_title VARCHAR(180) NOT NULL DEFAULT '',
+            half2_title VARCHAR(180) NOT NULL DEFAULT '',
+            month_content TEXT NOT NULL DEFAULT '',
+            half1_content TEXT NOT NULL DEFAULT '',
+            half2_content TEXT NOT NULL DEFAULT '',
+            updated_by VARCHAR(100) DEFAULT '',
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_food_feedback_sum_period
+            ON food_feedback_summaries(period_id);
+
+        CREATE TABLE IF NOT EXISTS food_feedback_entries (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            half_no SMALLINT NOT NULL DEFAULT 1,
+            row_order INT NOT NULL DEFAULT 1,
+            meal_type VARCHAR(80) NOT NULL DEFAULT '',
+            score NUMERIC(12, 2) NOT NULL DEFAULT 0,
+            persons_count INTEGER NOT NULL DEFAULT 0,
+            avg_score NUMERIC(12, 6) NOT NULL DEFAULT 0,
+            content TEXT NOT NULL DEFAULT '',
+            updated_by VARCHAR(100) DEFAULT '',
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_food_feedback_entries_period_half
+            ON food_feedback_entries(period_id, half_no, row_order, id);
+        """
     )
 ]
 
@@ -1235,6 +1271,11 @@ def run_migrations():
         seed_asset_audit_master_and_initial_data()
     except Exception as aa_e:
         print(f"  [WARNING] Asset Audit Master Seeding skipped: {aa_e}")
+
+    try:
+        seed_food_feedback_initial_data()
+    except Exception as ff_e:
+        print(f"  [WARNING] Food Feedback Seeding skipped: {ff_e}")
 
     return True
 
@@ -2361,6 +2402,120 @@ def seed_asset_audit_master_and_initial_data():
 
         conn.commit()
         print("  [OK] Asset Audit Master Data & Initial Entries Seeded & Verified")
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        db.release_db_connection(conn)
+
+
+def seed_food_feedback_initial_data():
+    """Seeds Aug'26-Nov'26 Food Feedback scores from Feedback score.xlsx idempotently without modifying any other tables."""
+    conn = db.get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM food_feedback_entries;")
+            if cur.fetchone()[0] > 0:
+                print("  [OK] Food Feedback Initial Data Verified")
+                return
+
+            feedback_seed = [
+                (
+                    "2026-08",
+                    "Aug 1-15th Food Feedback score",
+                    "Aug 16-31th Food Feedback score",
+                    [
+                        (1, 1, "Breakfast", 840, 216, 3.9),
+                        (1, 2, "Lunch", 774, 217, 3.5),
+                        (1, 3, "Snacks", 8, 2, 4.0),
+                        (1, 4, "Dinner", 543, 154, 3.5),
+                        (2, 1, "Breakfast", 130, 462, 3.5),
+                        (2, 2, "Lunch", 102, 31, 3.2),
+                        (2, 3, "Snacks", 11, 2, 5.5),
+                        (2, 4, "Dinner", 124, 31, 4.0),
+                    ],
+                ),
+                (
+                    "2026-09",
+                    "SEP 1-15th Food Feedback score",
+                    "SEP 16-30th Food Feedback score",
+                    [
+                        (1, 1, "Breakfast", 624, 144, 4.3),
+                        (1, 2, "Lunch", 471, 130, 3.6),
+                        (1, 3, "Snacks", 129, 35, 3.6),
+                        (1, 4, "Dinner", 1155, 309, 3.7),
+                        (2, 1, "Breakfast", 928, 269, 3.44),
+                        (2, 2, "Lunch", 739, 220, 3.35),
+                        (2, 3, "Snacks", 25, 8, 3.12),
+                        (2, 4, "Dinner", 444, 126, 3.52),
+                    ],
+                ),
+                (
+                    "2026-10",
+                    "OCT 1-15th Food Feedback score",
+                    "OCT 16-31th Food Feedback score",
+                    [
+                        (1, 1, "Breakfast", 592, 172, 3.4419),
+                        (1, 2, "Lunch", 668, 191, 3.497382),
+                        (1, 3, "Snacks", 8, 4, 2.0),
+                        (1, 4, "Dinner", 336, 94, 3.574468),
+                        (2, 1, "Breakfast", 556, 148, 3.76),
+                        (2, 2, "Lunch", 625, 188, 3.32),
+                        (2, 3, "Dinner", 290, 93, 3.12),
+                    ],
+                ),
+                (
+                    "2026-11",
+                    "NOV 1-15th Food Feedback score",
+                    "NOV 16-30th Food Feedback score",
+                    [
+                        (1, 1, "Breakfast", 618, 174, 3.55),
+                        (1, 2, "Lunch", 303, 90, 3.37),
+                        (1, 3, "Dinner", 191, 57, 3.35),
+                        (2, 1, "Breakfast", 879, 244, 3.6),
+                        (2, 2, "Lunch", 657, 180, 3.65),
+                        (2, 3, "Dinner", 1095, 261, 4.2),
+                    ],
+                ),
+            ]
+
+            seeded_rows = 0
+            for pcode, h1_title, h2_title, rows in feedback_seed:
+                cur.execute(
+                    "SELECT id FROM billing_periods WHERE module = 'food' AND period_code = %s ORDER BY id ASC LIMIT 1;",
+                    (pcode,),
+                )
+                pr = cur.fetchone()
+                if not pr:
+                    continue
+                pid = pr[0]
+                cur.execute(
+                    """
+                    INSERT INTO food_feedback_summaries (
+                        period_id, half1_title, half2_title, month_content, half1_content, half2_content, updated_by
+                    )
+                    VALUES (%s, %s, %s, '', '', '', 'excel_seed')
+                    ON CONFLICT (period_id) DO NOTHING;
+                    """,
+                    (pid, h1_title, h2_title),
+                )
+                for half_no, ord_i, meal, score, persons, avg_sc in rows:
+                    cur.execute(
+                        """
+                        INSERT INTO food_feedback_entries (
+                            period_id, half_no, row_order, meal_type, score, persons_count, avg_score, content, updated_by
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, '', 'excel_seed');
+                        """,
+                        (pid, half_no, ord_i, meal, score, persons, avg_sc),
+                    )
+                    seeded_rows += 1
+
+        conn.commit()
+        print(f"  [OK] Food Feedback Initial Data Seeded & Verified ({seeded_rows} rows across Aug-Nov'26)")
     except Exception:
         try:
             conn.rollback()

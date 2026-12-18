@@ -11495,3 +11495,515 @@ def copy_asset_audit_last_month(req: AssetAuditPeriodActionRequest):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ==============================================================================
+# FOOD FEEDBACK SUMMARY & MONTH-BY-MONTH TREND (ENTRY & DASHBOARD)
+# ==============================================================================
+
+DEFAULT_FOOD_FEEDBACK_MEALS = ["Breakfast", "Lunch", "Snacks", "Dinner"]
+
+
+def _ensure_food_feedback_tables(cur):
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS food_feedback_summaries (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL UNIQUE REFERENCES billing_periods(id) ON DELETE CASCADE,
+            half1_title VARCHAR(180) NOT NULL DEFAULT '',
+            half2_title VARCHAR(180) NOT NULL DEFAULT '',
+            month_content TEXT NOT NULL DEFAULT '',
+            half1_content TEXT NOT NULL DEFAULT '',
+            half2_content TEXT NOT NULL DEFAULT '',
+            updated_by VARCHAR(100) DEFAULT '',
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_food_feedback_sum_period
+            ON food_feedback_summaries(period_id);
+
+        CREATE TABLE IF NOT EXISTS food_feedback_entries (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            half_no SMALLINT NOT NULL DEFAULT 1,
+            row_order INT NOT NULL DEFAULT 1,
+            meal_type VARCHAR(80) NOT NULL DEFAULT '',
+            score NUMERIC(12, 2) NOT NULL DEFAULT 0,
+            persons_count INTEGER NOT NULL DEFAULT 0,
+            avg_score NUMERIC(12, 6) NOT NULL DEFAULT 0,
+            content TEXT NOT NULL DEFAULT '',
+            updated_by VARCHAR(100) DEFAULT '',
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_food_feedback_entries_period_half
+            ON food_feedback_entries(period_id, half_no, row_order, id);
+        """
+    )
+
+
+def _default_feedback_titles_for_period(p: Dict[str, Any]) -> Dict[str, str]:
+    label = str(p.get("period_label") or "").strip()
+    short_m = label.split("'")[0].strip() if label else "Month"
+    if not short_m:
+        short_m = "Month"
+    end_d = str(p.get("end_date") or "")
+    last_day = end_d.split("-")[2] if len(end_d.split("-")) == 3 else "30"
+    suffix = "31th" if last_day == "31" else f"{last_day}th"
+    return {
+        "half1_title": f"{short_m} 1-15th Food Feedback score",
+        "half2_title": f"{short_m} 16-{suffix} Food Feedback score",
+    }
+
+
+def _compute_food_feedback_stats(period: Dict[str, Any], h1_rows: List[Dict[str, Any]], h2_rows: List[Dict[str, Any]], summary_row: Dict[str, Any]) -> Dict[str, Any]:
+    def _half_stats(rows: List[Dict[str, Any]]):
+        total_score = sum(float(r.get("score") or 0) for r in rows)
+        total_persons = sum(int(r.get("persons_count") or 0) for r in rows)
+        rated = [float(r.get("avg_score") or 0) for r in rows if float(r.get("avg_score") or 0) > 0 or int(r.get("persons_count") or 0) > 0]
+        avg_val = round(sum(rated) / len(rated), 3) if rated else 0.0
+        return round(total_score, 2), int(total_persons), avg_val
+
+    h1_score, h1_persons, h1_avg = _half_stats(h1_rows)
+    h2_score, h2_persons, h2_avg = _half_stats(h2_rows)
+    all_rows = h1_rows + h2_rows
+    all_rated = [float(r.get("avg_score") or 0) for r in all_rows if float(r.get("avg_score") or 0) > 0 or int(r.get("persons_count") or 0) > 0]
+    overall_avg = round(sum(all_rated) / len(all_rated), 3) if all_rated else 0.0
+
+    meal_buckets: Dict[str, Dict[str, Any]] = {}
+    for r in all_rows:
+        m_name = str(r.get("meal_type") or "").strip()
+        if not m_name:
+            continue
+        b = meal_buckets.setdefault(m_name, {"scores": [], "score": 0.0, "persons": 0})
+        b["score"] += float(r.get("score") or 0)
+        b["persons"] += int(r.get("persons_count") or 0)
+        av = float(r.get("avg_score") or 0)
+        if av > 0 or int(r.get("persons_count") or 0) > 0:
+            b["scores"].append(av)
+
+    by_meal: Dict[str, Dict[str, Any]] = {}
+    for m_name, b in meal_buckets.items():
+        by_meal[m_name] = {
+            "avg_score": round(sum(b["scores"]) / len(b["scores"]), 3) if b["scores"] else 0.0,
+            "score": round(b["score"], 2),
+            "persons": int(b["persons"]),
+        }
+
+    has_content = bool(
+        (summary_row.get("month_content") or "").strip()
+        or (summary_row.get("half1_content") or "").strip()
+        or (summary_row.get("half2_content") or "").strip()
+    )
+    has_rows = any(not r.get("is_template") for r in all_rows)
+
+    return {
+        "period_id": period["id"],
+        "period_code": period["period_code"],
+        "period_label": period["period_label"],
+        "is_closed": bool(period.get("is_closed")),
+        "half1_score": h1_score,
+        "half1_persons": h1_persons,
+        "half1_avg": h1_avg,
+        "half2_score": h2_score,
+        "half2_persons": h2_persons,
+        "half2_avg": h2_avg,
+        "total_score": round(h1_score + h2_score, 2),
+        "total_persons": int(h1_persons + h2_persons),
+        "overall_avg": overall_avg,
+        "entries_count": len([r for r in all_rows if not r.get("is_template")]),
+        "by_meal": by_meal,
+        "has_data": bool(has_rows or has_content),
+    }
+
+
+def _fetch_food_feedback_payload(cur, target_period_id: Optional[int] = None, include_template: bool = False) -> Dict[str, Any]:
+    _ensure_food_feedback_tables(cur)
+    cur.execute(
+        """
+        SELECT id, period_code, period_label, start_date, end_date, COALESCE(is_closed, FALSE) AS is_closed
+        FROM billing_periods
+        WHERE module = 'food'
+        ORDER BY start_date ASC, id ASC;
+        """
+    )
+    periods = [
+        {
+            "id": r[0],
+            "period_code": r[1],
+            "period_label": r[2],
+            "start_date": str(r[3]) if r[3] else None,
+            "end_date": str(r[4]) if r[4] else None,
+            "is_closed": bool(r[5]),
+        }
+        for r in cur.fetchall()
+    ]
+    p_ids = [p["id"] for p in periods]
+
+    summaries_by_pid: Dict[int, Dict[str, Any]] = {}
+    entries_by_pid_half: Dict[int, Dict[str, List[Dict[str, Any]]]] = {pid: {"1": [], "2": []} for pid in p_ids}
+
+    if p_ids:
+        cur.execute(
+            """
+            SELECT period_id, half1_title, half2_title, month_content, half1_content, half2_content, updated_by, updated_at
+            FROM food_feedback_summaries
+            WHERE period_id = ANY(%s);
+            """,
+            (p_ids,),
+        )
+        for r in cur.fetchall():
+            summaries_by_pid[r[0]] = {
+                "period_id": r[0],
+                "half1_title": r[1] or "",
+                "half2_title": r[2] or "",
+                "month_content": r[3] or "",
+                "half1_content": r[4] or "",
+                "half2_content": r[5] or "",
+                "updated_by": r[6] or "",
+                "updated_at": r[7].isoformat() if hasattr(r[7], "isoformat") else str(r[7]),
+            }
+
+        cur.execute(
+            """
+            SELECT id, period_id, half_no, row_order, meal_type, score, persons_count, avg_score, content, updated_by, updated_at
+            FROM food_feedback_entries
+            WHERE period_id = ANY(%s)
+            ORDER BY period_id ASC, half_no ASC, row_order ASC, id ASC;
+            """,
+            (p_ids,),
+        )
+        for r in cur.fetchall():
+            h_key = "2" if int(r[2] or 1) == 2 else "1"
+            entries_by_pid_half.setdefault(r[1], {"1": [], "2": []})[h_key].append(
+                {
+                    "id": r[0],
+                    "period_id": r[1],
+                    "half_no": int(h_key),
+                    "row_order": int(r[3] or 1),
+                    "meal_type": r[4] or "",
+                    "score": float(r[5] or 0),
+                    "persons_count": int(r[6] or 0),
+                    "avg_score": float(r[7] or 0),
+                    "content": r[8] or "",
+                    "updated_by": r[9] or "",
+                    "updated_at": r[10].isoformat() if hasattr(r[10], "isoformat") else str(r[10]),
+                    "is_template": False,
+                }
+            )
+
+    all_periods_data: Dict[str, Any] = {}
+    trend: List[Dict[str, Any]] = []
+    enriched_periods: List[Dict[str, Any]] = []
+
+    prev_avg: Optional[float] = None
+    for p in periods:
+        pid = p["id"]
+        def_titles = _default_feedback_titles_for_period(p)
+        s_row = summaries_by_pid.get(
+            pid,
+            {
+                "period_id": pid,
+                "half1_title": def_titles["half1_title"],
+                "half2_title": def_titles["half2_title"],
+                "month_content": "",
+                "half1_content": "",
+                "half2_content": "",
+                "updated_by": "",
+                "updated_at": None,
+            },
+        )
+        h_map = entries_by_pid_half.get(pid, {"1": [], "2": []})
+        stats = _compute_food_feedback_stats(p, h_map["1"], h_map["2"], s_row)
+
+        delta_vs_prev = None
+        if stats["has_data"] and stats["overall_avg"] > 0:
+            if prev_avg is not None:
+                delta_vs_prev = round(stats["overall_avg"] - prev_avg, 3)
+            prev_avg = stats["overall_avg"]
+
+        all_periods_data[str(pid)] = {
+            "summary": s_row,
+            "entries_by_half": h_map,
+            "stats": {**stats, "delta_vs_prev": delta_vs_prev},
+        }
+        enriched_periods.append({**p, **stats, "delta_vs_prev": delta_vs_prev})
+        if stats["has_data"]:
+            trend.append(
+                {
+                    **stats,
+                    "delta_vs_prev": delta_vs_prev,
+                    "half1_title": s_row["half1_title"],
+                    "half2_title": s_row["half2_title"],
+                    "month_content": s_row["month_content"],
+                    "half1_content": s_row["half1_content"],
+                    "half2_content": s_row["half2_content"],
+                }
+            )
+
+    valid_pids = {p["id"] for p in periods}
+    if target_period_id is not None and target_period_id in valid_pids:
+        resolved_pid = target_period_id
+    else:
+        with_data = [p["id"] for p in enriched_periods if p["has_data"]]
+        resolved_pid = with_data[-1] if with_data else (periods[-1]["id"] if periods else None)
+
+    active_summary = {}
+    active_entries = {"1": [], "2": []}
+    active_stats = {}
+    if resolved_pid is not None and str(resolved_pid) in all_periods_data:
+        pdata = all_periods_data[str(resolved_pid)]
+        active_summary = dict(pdata["summary"])
+        active_entries = {"1": list(pdata["entries_by_half"]["1"]), "2": list(pdata["entries_by_half"]["2"])}
+        active_stats = dict(pdata["stats"])
+        if include_template and not active_entries["1"] and not active_entries["2"]:
+            for half_num in (1, 2):
+                active_entries[str(half_num)] = [
+                    {
+                        "id": None,
+                        "period_id": resolved_pid,
+                        "half_no": half_num,
+                        "row_order": idx,
+                        "meal_type": m,
+                        "score": 0.0,
+                        "persons_count": 0,
+                        "avg_score": 0.0,
+                        "content": "",
+                        "updated_by": "",
+                        "updated_at": None,
+                        "is_template": True,
+                    }
+                    for idx, m in enumerate(DEFAULT_FOOD_FEEDBACK_MEALS, start=1)
+                ]
+
+    return {
+        "status": "success",
+        "period_id": resolved_pid,
+        "periods": enriched_periods,
+        "summary": active_summary,
+        "entries_by_half": active_entries,
+        "stats": active_stats,
+        "trend": trend,
+        "all_periods_data": all_periods_data,
+        "has_data": bool(active_stats.get("has_data")),
+    }
+
+
+class FoodFeedbackRowIn(BaseModel):
+    row_order: Optional[int] = None
+    meal_type: str = ""
+    score: float = 0.0
+    persons_count: int = 0
+    avg_score: float = 0.0
+    content: str = ""
+
+
+class FoodFeedbackSaveRequest(BaseModel):
+    period_id: int
+    half1_title: str = ""
+    half2_title: str = ""
+    month_content: str = ""
+    half1_content: str = ""
+    half2_content: str = ""
+    entries_by_half: Dict[str, List[FoodFeedbackRowIn]] = {}
+    updated_by: Optional[str] = ""
+
+
+class FoodFeedbackActionRequest(BaseModel):
+    period_id: int
+    include_content: bool = False
+    updated_by: Optional[str] = ""
+
+
+@app.get("/api/food/feedback")
+def get_food_feedback(period_id: Optional[int] = None, include_template: bool = False):
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                payload = _fetch_food_feedback_payload(cur, target_period_id=period_id, include_template=include_template)
+                conn.commit()
+                return payload
+        finally:
+            db.release_db_connection(conn)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/food/feedback/save")
+def save_food_feedback(req: FoodFeedbackSaveRequest):
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_food_feedback_tables(cur)
+                cur.execute(
+                    "SELECT period_label, COALESCE(is_closed, FALSE) FROM billing_periods WHERE id = %s AND module = 'food';",
+                    (req.period_id,),
+                )
+                pr = cur.fetchone()
+                if not pr:
+                    raise HTTPException(status_code=404, detail="Food billing period not found")
+                if pr[1]:
+                    raise HTTPException(status_code=403, detail=f"{pr[0]} is locked. Unlock the month first to edit Food Feedback.")
+
+                upd_by = (req.updated_by or "").strip()
+                cur.execute(
+                    """
+                    INSERT INTO food_feedback_summaries (
+                        period_id, half1_title, half2_title, month_content, half1_content, half2_content, updated_by, updated_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                    ON CONFLICT (period_id) DO UPDATE SET
+                        half1_title = EXCLUDED.half1_title,
+                        half2_title = EXCLUDED.half2_title,
+                        month_content = EXCLUDED.month_content,
+                        half1_content = EXCLUDED.half1_content,
+                        half2_content = EXCLUDED.half2_content,
+                        updated_by = EXCLUDED.updated_by,
+                        updated_at = CURRENT_TIMESTAMP;
+                    """,
+                    (
+                        req.period_id,
+                        (req.half1_title or "").strip(),
+                        (req.half2_title or "").strip(),
+                        (req.month_content or "").strip(),
+                        (req.half1_content or "").strip(),
+                        (req.half2_content or "").strip(),
+                        upd_by,
+                    ),
+                )
+
+                cur.execute("DELETE FROM food_feedback_entries WHERE period_id = %s;", (req.period_id,))
+                for h_key in ("1", "2"):
+                    rows = req.entries_by_half.get(h_key) or []
+                    for idx, r in enumerate(rows, start=1):
+                        meal = (r.meal_type or "").strip()
+                        if not meal:
+                            continue
+                        cur.execute(
+                            """
+                            INSERT INTO food_feedback_entries (
+                                period_id, half_no, row_order, meal_type, score, persons_count, avg_score, content, updated_by, updated_at
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP);
+                            """,
+                            (
+                                req.period_id,
+                                int(h_key),
+                                int(r.row_order or idx),
+                                meal,
+                                float(r.score or 0.0),
+                                int(r.persons_count or 0),
+                                float(r.avg_score or 0.0),
+                                (r.content or "").strip(),
+                                upd_by,
+                            ),
+                        )
+
+                conn.commit()
+                payload = _fetch_food_feedback_payload(cur, target_period_id=req.period_id, include_template=False)
+                return {**payload, "message": f"Saved Food Feedback & Content for {pr[0]} successfully."}
+        finally:
+            db.release_db_connection(conn)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/food/feedback/copy-last-month")
+def copy_food_feedback_last_month(req: FoodFeedbackActionRequest):
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_food_feedback_tables(cur)
+                cur.execute(
+                    "SELECT period_label, start_date, COALESCE(is_closed, FALSE) FROM billing_periods WHERE id = %s AND module = 'food';",
+                    (req.period_id,),
+                )
+                pr = cur.fetchone()
+                if not pr:
+                    raise HTTPException(status_code=404, detail="Food billing period not found")
+                p_label, p_start, is_closed = pr[0], pr[1], pr[2]
+                if is_closed:
+                    raise HTTPException(status_code=403, detail=f"{p_label} is locked. Unlock the month first.")
+
+                cur.execute(
+                    """
+                    SELECT bp.id, bp.period_label, bp.end_date
+                    FROM billing_periods bp
+                    WHERE bp.module = 'food'
+                      AND bp.id <> %s
+                      AND (bp.start_date < %s OR (bp.start_date = %s AND bp.id < %s))
+                      AND EXISTS (SELECT 1 FROM food_feedback_entries f WHERE f.period_id = bp.id)
+                    ORDER BY bp.start_date DESC, bp.id DESC
+                    LIMIT 1;
+                    """,
+                    (req.period_id, p_start, p_start, req.period_id),
+                )
+                prev = cur.fetchone()
+                if not prev:
+                    raise HTTPException(status_code=404, detail="No previous Food Feedback month found to copy from.")
+
+                prev_id, prev_label = prev[0], prev[1]
+                upd_by = (req.updated_by or "copied_last_month").strip()
+
+                cur.execute("SELECT end_date FROM billing_periods WHERE id = %s;", (req.period_id,))
+                end_row = cur.fetchone()
+                def_titles = _default_feedback_titles_for_period({"period_label": p_label, "end_date": str(end_row[0]) if end_row and end_row[0] else ""})
+
+                prev_month_content = ""
+                prev_h1_content = ""
+                prev_h2_content = ""
+                if req.include_content:
+                    cur.execute(
+                        "SELECT month_content, half1_content, half2_content FROM food_feedback_summaries WHERE period_id = %s;",
+                        (prev_id,),
+                    )
+                    sr = cur.fetchone()
+                    if sr:
+                        prev_month_content, prev_h1_content, prev_h2_content = sr[0] or "", sr[1] or "", sr[2] or ""
+
+                cur.execute(
+                    """
+                    INSERT INTO food_feedback_summaries (
+                        period_id, half1_title, half2_title, month_content, half1_content, half2_content, updated_by, updated_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                    ON CONFLICT (period_id) DO UPDATE SET
+                        half1_title = EXCLUDED.half1_title,
+                        half2_title = EXCLUDED.half2_title,
+                        month_content = EXCLUDED.month_content,
+                        half1_content = EXCLUDED.half1_content,
+                        half2_content = EXCLUDED.half2_content,
+                        updated_by = EXCLUDED.updated_by,
+                        updated_at = CURRENT_TIMESTAMP;
+                    """,
+                    (req.period_id, def_titles["half1_title"], def_titles["half2_title"], prev_month_content, prev_h1_content, prev_h2_content, upd_by),
+                )
+
+                cur.execute("DELETE FROM food_feedback_entries WHERE period_id = %s;", (req.period_id,))
+                cur.execute(
+                    """
+                    INSERT INTO food_feedback_entries (
+                        period_id, half_no, row_order, meal_type, score, persons_count, avg_score, content, updated_by, updated_at
+                    )
+                    SELECT %s, half_no, row_order, meal_type, score, persons_count, avg_score,
+                           CASE WHEN %s THEN content ELSE '' END, %s, CURRENT_TIMESTAMP
+                    FROM food_feedback_entries
+                    WHERE period_id = %s
+                    ORDER BY half_no ASC, row_order ASC, id ASC;
+                    """,
+                    (req.period_id, bool(req.include_content), upd_by, prev_id),
+                )
+                conn.commit()
+                payload = _fetch_food_feedback_payload(cur, target_period_id=req.period_id, include_template=False)
+                return {**payload, "message": f"Copied Food Feedback from {prev_label} into {p_label}."}
+        finally:
+            db.release_db_connection(conn)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))

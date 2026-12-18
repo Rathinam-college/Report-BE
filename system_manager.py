@@ -606,6 +606,41 @@ def _remap_and_execute_sql_dump(sql_text: str, cur) -> None:
                 (int(_unquote_sql(vals[col_idx["period_id"]])),)
             )
         elif table in ("food_budget_tracking", "hostel_budget_tracking") and "budget_head" in col_idx:
+            if table == "food_budget_tracking" and "monthly_actuals" in col_idx:
+                ma_raw = _unquote_sql(vals[col_idx["monthly_actuals"]])
+                if isinstance(ma_raw, str):
+                    try:
+                        ma_obj = json.loads(ma_raw)
+                    except Exception:
+                        ma_obj = None
+                    if isinstance(ma_obj, dict):
+                        remapped_ma = {}
+                        for mk, mv in ma_obj.items():
+                            mk_str = str(mk).strip()
+                            if mk_str.isdigit() and int(mk_str) in period_id_map:
+                                remapped_ma[str(period_id_map[int(mk_str)])] = mv
+                            else:
+                                remapped_ma[mk_str] = mv
+                        vals[col_idx["monthly_actuals"]] = _sql_quote(json.dumps(remapped_ma))
+
+                        cur.execute(
+                            "SELECT id, period_code FROM billing_periods WHERE COALESCE(module, 'food') = 'food';"
+                        )
+                        food_code_map = {str(pcode or "").strip(): str(pid) for pid, pcode in cur.fetchall() if pcode}
+                        code_to_col = {
+                            "2026-06": "jun_26_actual",
+                            "2026-07": "jul_26_actual",
+                            "2026-08": "aug_26_actual",
+                            "2026-09": "sep_26_actual",
+                            "2026-10": "oct_26_actual",
+                            "2026-11": "nov_26_actual",
+                            "2026-12": "dec_26_actual",
+                        }
+                        for pcode, col_name in code_to_col.items():
+                            pid_str = food_code_map.get(pcode)
+                            if pid_str and pid_str in remapped_ma and remapped_ma[pid_str] is not None and col_name in col_idx:
+                                vals[col_idx[col_name]] = str(float(remapped_ma[pid_str]))
+
             cur.execute(
                 f"DELETE FROM {table} WHERE budget_head = %s;",
                 (_unquote_sql(vals[col_idx["budget_head"]]),)

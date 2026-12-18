@@ -1251,35 +1251,6 @@ def get_food_budget_tracking():
                             conv[k] = v
                     items.append(conv)
 
-                if not items:
-                    default_heads = [
-                        (1, 'Food Material', 126608030.0, 0.0, 6686557.0, 8319829.0, 7667497.0, 10934147.0, 10123675.0),
-                        (2, 'Food Team Salary', 23020132.0, 0.0, 1694705.0, 1628691.0, 1862412.0, 1834324.0, 1988139.0),
-                        (3, 'Contract Labour Expenses', 11292833.0, 0.0, 699188.0, 828184.0, 805171.0, 960290.0, 1020122.0),
-                        (4, 'Catering Vendor Expenses', 5486000.0, 0.0, 260700.0, 410500.0, 299600.0, 515200.0, 498600.0),
-                        (5, 'FC Maintenance/Power/Water/Vehicle', 6170173.0, 0.0, 426223.0, 321543.0, 532933.0, 495861.0, 459483.0),
-                        (6, 'Event/Additional Food', 2263630.0, 0.0, 254495.0, 217870.0, 114490.0, 76775.0, 210525.0),
-                        (7, 'Food Festival', 2531639.0, 0.0, 0.0, 0.0, 551639.0, 0.0, 0.0),
-                        (8, 'Staff Welfare', 325000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-                    ]
-                    for dh in default_heads:
-                        s_no, b_head, sanc, limit, jun, jul, aug, sep, oct_val = dh
-                        m_dict = {'12': jun, '14': jul, '18': aug, '19': sep, '311': oct_val}
-                        cur.execute('''
-                            INSERT INTO food_budget_tracking 
-                            (s_no, budget_head, sanctioned_amount, month_limit, jun_26_actual, jul_26_actual, aug_26_actual, sep_26_actual, oct_26_actual, monthly_actuals)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                            ON CONFLICT (budget_head) DO NOTHING;
-                        ''', (s_no, b_head, sanc, limit, jun, jul, aug, sep, oct_val, json.dumps(m_dict)))
-                    conn.commit()
-                    cur.execute("SELECT * FROM food_budget_tracking ORDER BY s_no ASC")
-                    rows = cur.fetchall()
-                    items = []
-                    for r in rows:
-                        row_dict = dict(zip(desc, r))
-                        conv = {k: (float(v) if isinstance(v, (int, float, Decimal)) and not isinstance(v, bool) else v) for k, v in row_dict.items()}
-                        items.append(conv)
-
                 months = ["jun_26_actual", "jul_26_actual", "aug_26_actual", "sep_26_actual", "oct_26_actual", "nov_26_actual", "dec_26_actual"]
                 monthly_totals = {m: sum(float(r.get(m) or 0) for r in items) for m in months}
 

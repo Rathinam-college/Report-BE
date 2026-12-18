@@ -643,16 +643,7 @@ MIGRATION_STEPS = [
             (6, 'Event/Additional Food', 2263630.0, 0.0, 254495.0, 217870.0, 114490.0, 76775.0, 210525.0),
             (7, 'Food Festival', 2531639.0, 0.0, 0.0, 0.0, 551639.0, 0.0, 0.0),
             (8, 'Staff Welfare', 325000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-        ON CONFLICT (budget_head) DO UPDATE SET
-            s_no = EXCLUDED.s_no,
-            sanctioned_amount = EXCLUDED.sanctioned_amount,
-            month_limit = EXCLUDED.month_limit,
-            jun_26_actual = EXCLUDED.jun_26_actual,
-            jul_26_actual = EXCLUDED.jul_26_actual,
-            aug_26_actual = EXCLUDED.aug_26_actual,
-            sep_26_actual = EXCLUDED.sep_26_actual,
-            oct_26_actual = EXCLUDED.oct_26_actual,
-            updated_at = CURRENT_TIMESTAMP;
+        ON CONFLICT (budget_head) DO NOTHING;
         """
     ),
     (

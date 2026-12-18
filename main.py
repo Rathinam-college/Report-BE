@@ -12007,3 +12007,652 @@ def copy_food_feedback_last_month(req: FoodFeedbackActionRequest):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ==============================================================================
+# CCTV DAILY CHECKLISTS (NVR, WARDEN BIOMETRIC, ZKTECO/HIKVISION BIOMETRIC)
+# ==============================================================================
+
+CCTV_CHECKLIST_TYPES = ("nvr", "warden", "zkteco")
+
+
+def _normalize_checklist_type(val: Optional[str]) -> str:
+    c = str(val or "").strip().lower()
+    if c not in CCTV_CHECKLIST_TYPES:
+        raise HTTPException(status_code=400, detail=f"Invalid checklist_type '{val}'. Expected one of {CCTV_CHECKLIST_TYPES}.")
+    return c
+
+
+def _ensure_cctv_checklist_tables(cur):
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS cctv_checklist_devices (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            checklist_type VARCHAR(20) NOT NULL,
+            row_order INT NOT NULL DEFAULT 1,
+            sno VARCHAR(20) NOT NULL DEFAULT '',
+            device_name VARCHAR(200) NOT NULL,
+            ip_address VARCHAR(120) NOT NULL DEFAULT '',
+            channel_count INT NOT NULL DEFAULT 0,
+            direction VARCHAR(60) NOT NULL DEFAULT '',
+            brand VARCHAR(80) NOT NULL DEFAULT '',
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_cctv_chk_dev_period_type
+            ON cctv_checklist_devices(period_id, checklist_type, row_order, id);
+
+        CREATE TABLE IF NOT EXISTS cctv_checklist_daily_status (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            checklist_type VARCHAR(20) NOT NULL,
+            device_id INTEGER NOT NULL REFERENCES cctv_checklist_devices(id) ON DELETE CASCADE,
+            entry_date DATE NOT NULL,
+            status VARCHAR(20) NOT NULL DEFAULT 'ONLINE',
+            remark TEXT NOT NULL DEFAULT '',
+            updated_by VARCHAR(120) NOT NULL DEFAULT '',
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (device_id, entry_date)
+        );
+        CREATE INDEX IF NOT EXISTS idx_cctv_chk_status_period_type_date
+            ON cctv_checklist_daily_status(period_id, checklist_type, entry_date);
+
+        CREATE TABLE IF NOT EXISTS cctv_checklist_holidays (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            checklist_type VARCHAR(20) NOT NULL,
+            holiday_date DATE NOT NULL,
+            label VARCHAR(120) NOT NULL DEFAULT 'HOLIDAY',
+            UNIQUE (period_id, checklist_type, holiday_date)
+        );
+        """
+    )
+
+
+def _seed_cctv_checklist_devices(cur, target_pid: int, checklist_type: str):
+    _ensure_cctv_checklist_tables(cur)
+    cur.execute(
+        "SELECT COUNT(*) FROM cctv_checklist_devices WHERE period_id = %s AND checklist_type = %s;",
+        (target_pid, checklist_type),
+    )
+    if cur.fetchone()[0] > 0:
+        return
+
+    cur.execute(
+        """
+        SELECT cd.period_id
+        FROM cctv_checklist_devices cd
+        JOIN billing_periods bp ON bp.id = cd.period_id
+        WHERE cd.checklist_type = %s AND cd.period_id <> %s
+        ORDER BY bp.start_date DESC, cd.period_id DESC
+        LIMIT 1;
+        """,
+        (checklist_type, target_pid),
+    )
+    src = cur.fetchone()
+    if src:
+        cur.execute(
+            """
+            INSERT INTO cctv_checklist_devices (
+                period_id, checklist_type, row_order, sno, device_name,
+                ip_address, channel_count, direction, brand, is_active
+            )
+            SELECT %s, checklist_type, row_order, sno, device_name,
+                   ip_address, channel_count, direction, brand, is_active
+            FROM cctv_checklist_devices
+            WHERE period_id = %s AND checklist_type = %s
+            ORDER BY row_order ASC, id ASC;
+            """,
+            (target_pid, src[0], checklist_type),
+        )
+
+
+def _fetch_cctv_checklist_payload(cur, target_pid: int, checklist_type: str):
+    from datetime import timedelta
+
+    _seed_cctv_checklist_devices(cur, target_pid, checklist_type)
+    cur.execute(
+        "SELECT id, period_code, period_label, start_date, end_date, is_closed FROM billing_periods WHERE id = %s;",
+        (target_pid,),
+    )
+    p_row = cur.fetchone()
+    if not p_row:
+        raise HTTPException(status_code=404, detail="Billing period not found")
+
+    cur.execute(
+        """
+        SELECT id, row_order, sno, device_name, ip_address, channel_count, direction, brand, is_active
+        FROM cctv_checklist_devices
+        WHERE period_id = %s AND checklist_type = %s
+        ORDER BY row_order ASC, id ASC;
+        """,
+        (target_pid, checklist_type),
+    )
+    devices = [
+        {
+            "id": r[0],
+            "row_order": int(r[1] or idx),
+            "sno": r[2] or str(idx),
+            "device_name": r[3] or "",
+            "ip_address": r[4] or "",
+            "channel_count": int(r[5] or 0),
+            "direction": r[6] or "",
+            "brand": r[7] or "",
+            "is_active": bool(r[8]),
+        }
+        for idx, r in enumerate(cur.fetchall(), start=1)
+    ]
+
+    cur.execute(
+        """
+        SELECT id, holiday_date, label
+        FROM cctv_checklist_holidays
+        WHERE period_id = %s AND checklist_type = %s
+        ORDER BY holiday_date ASC;
+        """,
+        (target_pid, checklist_type),
+    )
+    holidays = [{"id": r[0], "holiday_date": r[1].isoformat(), "label": r[2]} for r in cur.fetchall()]
+    hol_map = {h["holiday_date"]: h["label"] for h in holidays}
+
+    cur.execute(
+        """
+        SELECT device_id, entry_date, status, remark
+        FROM cctv_checklist_daily_status
+        WHERE period_id = %s AND checklist_type = %s
+        ORDER BY entry_date ASC, device_id ASC;
+        """,
+        (target_pid, checklist_type),
+    )
+    status_map = {}
+    recorded_dates_set = set()
+    for r in cur.fetchall():
+        d_iso = r[1].isoformat()
+        recorded_dates_set.add(d_iso)
+        status_map.setdefault(d_iso, {})[str(r[0])] = {
+            "status": (r[2] or "ONLINE").upper(),
+            "remark": r[3] or "",
+        }
+
+    start_date, end_date = p_row[3], p_row[4]
+    days = []
+    if start_date and end_date:
+        curr = start_date
+        while curr <= end_date:
+            d_iso = curr.isoformat()
+            is_sunday = curr.weekday() == 6
+            raw_hol = hol_map.get(d_iso)
+            if raw_hol and str(raw_hol).strip().upper() == "WORKING":
+                hol_label = None
+            else:
+                hol_label = raw_hol or ("SUNDAY" if is_sunday else None)
+
+            if hol_label:
+                days.append({
+                    "date": d_iso,
+                    "day_num": curr.day,
+                    "weekday": curr.strftime("%a"),
+                    "is_holiday": True,
+                    "holiday_label": hol_label,
+                    "has_entries": False,
+                    "online_count": 0,
+                    "offline_count": 0,
+                    "na_count": 0,
+                    "pending_count": 0,
+                    "statuses": {},
+                })
+            else:
+                day_entries = status_map.get(d_iso, {})
+                has_entries = len(day_entries) > 0
+                on_cnt = 0
+                off_cnt = 0
+                na_cnt = 0
+                pend_cnt = 0
+                statuses_out = {}
+                for dev in devices:
+                    did = str(dev["id"])
+                    entry = day_entries.get(did)
+                    if not entry:
+                        pend_cnt += 1
+                        statuses_out[did] = {"status": "PENDING", "remark": ""}
+                    else:
+                        st = entry["status"]
+                        if st == "OFFLINE":
+                            off_cnt += 1
+                        elif st == "NA":
+                            na_cnt += 1
+                        else:
+                            on_cnt += 1
+                        statuses_out[did] = entry
+
+                days.append({
+                    "date": d_iso,
+                    "day_num": curr.day,
+                    "weekday": curr.strftime("%a"),
+                    "is_holiday": False,
+                    "holiday_label": None,
+                    "has_entries": has_entries,
+                    "online_count": on_cnt,
+                    "offline_count": off_cnt,
+                    "na_count": na_cnt,
+                    "pending_count": pend_cnt,
+                    "statuses": statuses_out,
+                })
+            curr += timedelta(days=1)
+
+    working_days = [d for d in days if not d["is_holiday"]]
+    recorded_working = [d for d in working_days if d["has_entries"]]
+    latest_rec = recorded_working[-1] if recorded_working else None
+    sum_on = sum(d["online_count"] for d in recorded_working)
+    sum_off = sum(d["offline_count"] for d in recorded_working)
+    denom = sum_on + sum_off
+    avg_uptime = round((sum_on / denom) * 100.0, 1) if denom > 0 else 0.0
+
+    offline_remarks = []
+    dev_lookup = {str(d["id"]): d for d in devices}
+    for d in days:
+        if d["is_holiday"]:
+            continue
+        for did, info in d["statuses"].items():
+            if info["status"] == "OFFLINE" or info.get("remark"):
+                dv = dev_lookup.get(did, {})
+                offline_remarks.append({
+                    "date": d["date"],
+                    "device_id": int(did),
+                    "sno": dv.get("sno", ""),
+                    "device_name": dv.get("device_name", ""),
+                    "ip_address": dv.get("ip_address", ""),
+                    "direction": dv.get("direction", ""),
+                    "brand": dv.get("brand", ""),
+                    "status": info["status"],
+                    "remark": info.get("remark", ""),
+                })
+
+    return {
+        "checklist_type": checklist_type,
+        "period": {
+            "id": p_row[0],
+            "period_code": p_row[1],
+            "period_label": p_row[2],
+            "start_date": start_date.isoformat() if start_date else None,
+            "end_date": end_date.isoformat() if end_date else None,
+            "is_closed": bool(p_row[5]),
+        },
+        "devices": devices,
+        "holidays": holidays,
+        "days": days,
+        "offline_remarks": offline_remarks,
+        "summary": {
+            "total_devices": len(devices),
+            "working_days": len(working_days),
+            "recorded_days": len(recorded_working),
+            "latest_date": latest_rec["date"] if latest_rec else None,
+            "latest_online": latest_rec["online_count"] if latest_rec else 0,
+            "latest_offline": latest_rec["offline_count"] if latest_rec else 0,
+            "latest_na": latest_rec["na_count"] if latest_rec else 0,
+            "avg_uptime_pct": avg_uptime,
+        },
+    }
+
+
+class CctvChecklistDayItemIn(BaseModel):
+    device_id: int
+    status: str = "ONLINE"
+    remark: str = ""
+
+
+class CctvChecklistDaySaveRequest(BaseModel):
+    period_id: int
+    checklist_type: str
+    entry_date: str
+    is_holiday: bool = False
+    holiday_label: str = "HOLIDAY"
+    clear_day: bool = False
+    entries: List[CctvChecklistDayItemIn] = []
+    updated_by: Optional[str] = ""
+
+
+class CctvChecklistQuickToggleRequest(BaseModel):
+    period_id: int
+    checklist_type: str
+    device_id: int
+    entry_date: str
+    status: str = "ONLINE"
+    remark: str = ""
+    updated_by: Optional[str] = ""
+
+
+class CctvChecklistDeviceIn(BaseModel):
+    id: Optional[int] = None
+    sno: str = ""
+    device_name: str
+    ip_address: str = ""
+    channel_count: int = 0
+    direction: str = ""
+    brand: str = ""
+
+
+class CctvChecklistDevicesSaveRequest(BaseModel):
+    period_id: int
+    checklist_type: str
+    devices: List[CctvChecklistDeviceIn] = []
+
+
+@app.get("/api/cctv/checklist")
+def get_cctv_checklist(period_id: Optional[int] = None, checklist_type: str = "nvr"):
+    ctype = _normalize_checklist_type(checklist_type)
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_cctv_checklist_tables(cur)
+                cur.execute(
+                    """
+                    SELECT id, period_code, period_label, start_date, end_date, is_closed
+                    FROM billing_periods
+                    WHERE module = 'cctv'
+                    ORDER BY start_date ASC, id ASC;
+                    """
+                )
+                periods = [
+                    {
+                        "id": r[0],
+                        "period_code": r[1],
+                        "period_label": r[2],
+                        "start_date": str(r[3]) if r[3] else None,
+                        "end_date": str(r[4]) if r[4] else None,
+                        "is_closed": bool(r[5]),
+                    }
+                    for r in cur.fetchall()
+                ]
+                target_pid = periods[-1]["id"] if (period_id is None and periods) else period_id
+                if target_pid is None:
+                    return {
+                        "status": "ok",
+                        "checklist_type": ctype,
+                        "periods": [],
+                        "devices": [],
+                        "holidays": [],
+                        "days": [],
+                        "offline_remarks": [],
+                        "summary": {"total_devices": 0, "working_days": 0, "recorded_days": 0, "latest_online": 0, "latest_offline": 0, "avg_uptime_pct": 0.0},
+                    }
+                payload = _fetch_cctv_checklist_payload(cur, target_pid, ctype)
+                conn.commit()
+                return {"status": "ok", "periods": periods, **payload}
+        finally:
+            db.release_db_connection(conn)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/cctv/checklists/summary")
+def get_all_cctv_checklists_summary(period_id: Optional[int] = None):
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_cctv_checklist_tables(cur)
+                cur.execute(
+                    """
+                    SELECT id, period_code, period_label, start_date, end_date, is_closed
+                    FROM billing_periods
+                    WHERE module = 'cctv'
+                    ORDER BY start_date ASC, id ASC;
+                    """
+                )
+                p_rows = cur.fetchall()
+                if not p_rows:
+                    return {"status": "ok", "period": None, "checklists": {}}
+
+                target_pid = p_rows[-1][0] if period_id is None else period_id
+                checklists = {}
+                for ctype in CCTV_CHECKLIST_TYPES:
+                    pl = _fetch_cctv_checklist_payload(cur, target_pid, ctype)
+                    checklists[ctype] = {
+                        "checklist_type": ctype,
+                        "summary": pl["summary"],
+                        "offline_remarks": pl["offline_remarks"],
+                        "devices": pl["devices"],
+                        "days": pl["days"],
+                    }
+                conn.commit()
+                sel_p = next((r for r in p_rows if r[0] == target_pid), p_rows[-1])
+                return {
+                    "status": "ok",
+                    "period": {
+                        "id": sel_p[0],
+                        "period_code": sel_p[1],
+                        "period_label": sel_p[2],
+                        "start_date": str(sel_p[3]) if sel_p[3] else None,
+                        "end_date": str(sel_p[4]) if sel_p[4] else None,
+                        "is_closed": bool(sel_p[5]),
+                    },
+                    "checklists": checklists,
+                }
+        finally:
+            db.release_db_connection(conn)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/cctv/checklist/daily-entry/save")
+def save_cctv_checklist_daily_entry(req: CctvChecklistDaySaveRequest):
+    from datetime import date as dt_date
+
+    ctype = _normalize_checklist_type(req.checklist_type)
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_cctv_checklist_tables(cur)
+                cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s;", (req.period_id,))
+                pr = cur.fetchone()
+                if not pr:
+                    raise HTTPException(status_code=404, detail="Billing period not found")
+                if pr[0]:
+                    raise HTTPException(status_code=403, detail="This billing period is locked.")
+
+                target_date = dt_date.fromisoformat(req.entry_date.strip()[:10])
+                is_sunday = target_date.weekday() == 6
+
+                cur.execute(
+                    "DELETE FROM cctv_checklist_holidays WHERE period_id = %s AND checklist_type = %s AND holiday_date = %s;",
+                    (req.period_id, ctype, target_date),
+                )
+                if req.is_holiday:
+                    hol_label = (req.holiday_label or ("SUNDAY" if is_sunday else "HOLIDAY")).strip().upper()
+                    cur.execute(
+                        """
+                        INSERT INTO cctv_checklist_holidays (period_id, checklist_type, holiday_date, label)
+                        VALUES (%s, %s, %s, %s)
+                        ON CONFLICT (period_id, checklist_type, holiday_date) DO UPDATE SET label = EXCLUDED.label;
+                        """,
+                        (req.period_id, ctype, target_date, hol_label),
+                    )
+                elif is_sunday:
+                    cur.execute(
+                        """
+                        INSERT INTO cctv_checklist_holidays (period_id, checklist_type, holiday_date, label)
+                        VALUES (%s, %s, %s, 'WORKING')
+                        ON CONFLICT (period_id, checklist_type, holiday_date) DO UPDATE SET label = 'WORKING';
+                        """,
+                        (req.period_id, ctype, target_date),
+                    )
+
+                cur.execute(
+                    "DELETE FROM cctv_checklist_daily_status WHERE period_id = %s AND checklist_type = %s AND entry_date = %s;",
+                    (req.period_id, ctype, target_date),
+                )
+
+                if not req.is_holiday and not req.clear_day:
+                    upd_by = (req.updated_by or "").strip()
+                    for item in req.entries:
+                        st = str(item.status or "ONLINE").strip().upper()
+                        if st not in ("ONLINE", "OFFLINE", "NA"):
+                            st = "ONLINE"
+                        cur.execute(
+                            """
+                            INSERT INTO cctv_checklist_daily_status (
+                                period_id, checklist_type, device_id, entry_date, status, remark, updated_by, updated_at
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                            ON CONFLICT (device_id, entry_date) DO UPDATE SET
+                                status = EXCLUDED.status,
+                                remark = EXCLUDED.remark,
+                                updated_by = EXCLUDED.updated_by,
+                                updated_at = CURRENT_TIMESTAMP;
+                            """,
+                            (req.period_id, ctype, int(item.device_id), target_date, st, (item.remark or "").strip(), upd_by),
+                        )
+
+                conn.commit()
+                payload = _fetch_cctv_checklist_payload(cur, req.period_id, ctype)
+                return {
+                    "status": "ok",
+                    "message": f"Saved {ctype.upper()} checklist for {target_date.isoformat()}",
+                    **payload,
+                }
+        finally:
+            db.release_db_connection(conn)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/cctv/checklist/quick-toggle")
+def quick_toggle_cctv_checklist_cell(req: CctvChecklistQuickToggleRequest):
+    from datetime import date as dt_date
+
+    ctype = _normalize_checklist_type(req.checklist_type)
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_cctv_checklist_tables(cur)
+                cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s;", (req.period_id,))
+                pr = cur.fetchone()
+                if not pr:
+                    raise HTTPException(status_code=404, detail="Billing period not found")
+                if pr[0]:
+                    raise HTTPException(status_code=403, detail="This billing period is locked.")
+
+                target_date = dt_date.fromisoformat(req.entry_date.strip()[:10])
+                st = str(req.status or "ONLINE").strip().upper()
+                if st not in ("ONLINE", "OFFLINE", "NA", "PENDING"):
+                    st = "ONLINE"
+
+                if st == "PENDING":
+                    cur.execute(
+                        "DELETE FROM cctv_checklist_daily_status WHERE device_id = %s AND entry_date = %s;",
+                        (int(req.device_id), target_date),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        INSERT INTO cctv_checklist_daily_status (
+                            period_id, checklist_type, device_id, entry_date, status, remark, updated_by, updated_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                        ON CONFLICT (device_id, entry_date) DO UPDATE SET
+                            status = EXCLUDED.status,
+                            remark = EXCLUDED.remark,
+                            updated_by = EXCLUDED.updated_by,
+                            updated_at = CURRENT_TIMESTAMP;
+                        """,
+                        (req.period_id, ctype, int(req.device_id), target_date, st, (req.remark or "").strip(), (req.updated_by or "").strip()),
+                    )
+                conn.commit()
+                payload = _fetch_cctv_checklist_payload(cur, req.period_id, ctype)
+                return {"status": "ok", **payload}
+        finally:
+            db.release_db_connection(conn)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/cctv/checklist/devices/save")
+def save_cctv_checklist_devices(req: CctvChecklistDevicesSaveRequest):
+    ctype = _normalize_checklist_type(req.checklist_type)
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_cctv_checklist_tables(cur)
+                cur.execute("SELECT is_closed FROM billing_periods WHERE id = %s;", (req.period_id,))
+                pr = cur.fetchone()
+                if not pr:
+                    raise HTTPException(status_code=404, detail="Billing period not found")
+                if pr[0]:
+                    raise HTTPException(status_code=403, detail="This billing period is locked.")
+
+                cur.execute(
+                    "SELECT id FROM cctv_checklist_devices WHERE period_id = %s AND checklist_type = %s;",
+                    (req.period_id, ctype),
+                )
+                existing_ids = {r[0] for r in cur.fetchall()}
+                kept_ids = set()
+
+                for idx, dev in enumerate(req.devices, start=1):
+                    name = (dev.device_name or "").strip()
+                    if not name:
+                        continue
+                    sno_val = (dev.sno or "").strip() or str(idx)
+                    ip_val = (dev.ip_address or "").strip()
+                    ch_val = max(0, int(dev.channel_count or 0))
+                    dir_val = (dev.direction or "").strip()
+                    brand_val = (dev.brand or "").strip()
+
+                    if dev.id and dev.id in existing_ids:
+                        kept_ids.add(dev.id)
+                        cur.execute(
+                            """
+                            UPDATE cctv_checklist_devices
+                            SET row_order = %s, sno = %s, device_name = %s, ip_address = %s,
+                                channel_count = %s, direction = %s, brand = %s, updated_at = CURRENT_TIMESTAMP
+                            WHERE id = %s AND period_id = %s AND checklist_type = %s;
+                            """,
+                            (idx, sno_val, name, ip_val, ch_val, dir_val, brand_val, dev.id, req.period_id, ctype),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            INSERT INTO cctv_checklist_devices (
+                                period_id, checklist_type, row_order, sno, device_name,
+                                ip_address, channel_count, direction, brand, is_active
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE);
+                            """,
+                            (req.period_id, ctype, idx, sno_val, name, ip_val, ch_val, dir_val, brand_val),
+                        )
+
+                to_delete = list(existing_ids - kept_ids)
+                if to_delete:
+                    cur.execute(
+                        "DELETE FROM cctv_checklist_devices WHERE period_id = %s AND checklist_type = %s AND id = ANY(%s);",
+                        (req.period_id, ctype, to_delete),
+                    )
+
+                conn.commit()
+                payload = _fetch_cctv_checklist_payload(cur, req.period_id, ctype)
+                return {
+                    "status": "ok",
+                    "message": f"Saved {ctype.upper()} device master list ({len(payload['devices'])} devices)",
+                    **payload,
+                }
+        finally:
+            db.release_db_connection(conn)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+

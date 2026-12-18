@@ -1179,6 +1179,52 @@ MIGRATION_STEPS = [
         CREATE INDEX IF NOT EXISTS idx_food_feedback_entries_period_half
             ON food_feedback_entries(period_id, half_no, row_order, id);
         """
+    ),
+    (
+        "CCTV NVR, Warden & ZKTeco Daily Checklist Tables",
+        """
+        CREATE TABLE IF NOT EXISTS cctv_checklist_devices (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            checklist_type VARCHAR(20) NOT NULL,
+            row_order INT NOT NULL DEFAULT 1,
+            sno VARCHAR(20) NOT NULL DEFAULT '',
+            device_name VARCHAR(200) NOT NULL,
+            ip_address VARCHAR(120) NOT NULL DEFAULT '',
+            channel_count INT NOT NULL DEFAULT 0,
+            direction VARCHAR(60) NOT NULL DEFAULT '',
+            brand VARCHAR(80) NOT NULL DEFAULT '',
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_cctv_chk_dev_period_type
+            ON cctv_checklist_devices(period_id, checklist_type, row_order, id);
+
+        CREATE TABLE IF NOT EXISTS cctv_checklist_daily_status (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            checklist_type VARCHAR(20) NOT NULL,
+            device_id INTEGER NOT NULL REFERENCES cctv_checklist_devices(id) ON DELETE CASCADE,
+            entry_date DATE NOT NULL,
+            status VARCHAR(20) NOT NULL DEFAULT 'ONLINE',
+            remark TEXT NOT NULL DEFAULT '',
+            updated_by VARCHAR(120) NOT NULL DEFAULT '',
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (device_id, entry_date)
+        );
+        CREATE INDEX IF NOT EXISTS idx_cctv_chk_status_period_type_date
+            ON cctv_checklist_daily_status(period_id, checklist_type, entry_date);
+
+        CREATE TABLE IF NOT EXISTS cctv_checklist_holidays (
+            id SERIAL PRIMARY KEY,
+            period_id INTEGER NOT NULL REFERENCES billing_periods(id) ON DELETE CASCADE,
+            checklist_type VARCHAR(20) NOT NULL,
+            holiday_date DATE NOT NULL,
+            label VARCHAR(120) NOT NULL DEFAULT 'HOLIDAY',
+            UNIQUE (period_id, checklist_type, holiday_date)
+        );
+        """
     )
 ]
 
@@ -1276,6 +1322,11 @@ def run_migrations():
         seed_food_feedback_initial_data()
     except Exception as ff_e:
         print(f"  [WARNING] Food Feedback Seeding skipped: {ff_e}")
+
+    try:
+        seed_cctv_checklists_excel_months()
+    except Exception as chk_e:
+        print(f"  [WARNING] CCTV NVR/Warden/ZKTeco Checklist Seeding skipped: {chk_e}")
 
     return True
 
@@ -2516,6 +2567,293 @@ def seed_food_feedback_initial_data():
 
         conn.commit()
         print(f"  [OK] Food Feedback Initial Data Seeded & Verified ({seeded_rows} rows across Aug-Nov'26)")
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        db.release_db_connection(conn)
+
+
+def seed_cctv_checklists_excel_months():
+    """Seeds June, August, September, and October 2026 NVR, Warden Biometric, and ZKTeco/Hikvision checklists idempotently."""
+    from datetime import date
+    from psycopg2.extras import execute_values
+
+    june_nvr_devices = [
+        ("1", "NEW NXXT PARKING GENERATOR ROOM NVR", "192.168.73.200", 64, "", ""),
+        ("2", "B-BLOCK , R&D CENTER", "192.168.75.97", 32, "", ""),
+        ("3", "SECURITY CABIN VIEW NVR", "192.168.75.93", 32, "", ""),
+        ("4", "ALL FOOD COURT AND KITCHEN AND STORE", "192.168.75.99", 32, "", ""),
+        ("5", "OLD MAIN NVR", "192.168.75.94", 32, "", ""),
+        ("6", "AIC", "192.168.74.100", 16, "", ""),
+        ("7", "LARSII NVR", "192.168.74.150", 32, "", ""),
+        ("8", "RPS SCHOOL NEW NVR ( 2 )", "192.168.76.250", 64, "", ""),
+        ("9", "NEW PHARMACHY NVR", "192.168.72.149", 32, "", ""),
+        ("10", "MAINROAD NVR", "192.168.74.50", 32, "", ""),
+        ("11", "KPM SCHOOL NVR ( NEW )", "192.168.74.240", 32, "", ""),
+        ("12", "A BLOCK", "192.168.75.123", 64, "", ""),
+        ("13", "CHILLIES , WHITE BUILDING , KPM HOSTEL", "192.168.73.100", 64, "", ""),
+        ("14", "ALL KINGS HOSTEL", "192.168.73.50", 64, "", ""),
+        ("15", "C BLOCK 1ST AND 2ND FLOOR NVR", "192.168.73.150", 64, "", ""),
+        ("16", "RCP & ADCE", "192.168.72.250", 32, "", ""),
+        ("17", "RCAS NEW NVR", "192.168.72.100", 64, "", ""),
+        ("18", "WESTEND HOSTEL NEW NVR", "192.168.72.200", 64, "", ""),
+        ("19", "RPS SCHOOL NEW NVR ( 1 )", "192.168.75.136", 64, "", ""),
+        ("20", "RPS SPORTS AREA NEW NVR", "192.168.72.142", 8, "", ""),
+        ("21", "PHARMACY EXAM PAPER CORRECTION ROOM", "192.168.72.143", 8, "", ""),
+        ("22", "C BLOCK 3RD AND 4TH FLOOR NVR", "192.168.74.222", 64, "", ""),
+        ("23", "DIVAS 1 & 2 HOSTEL NVR", "192.168.72.50", 64, "", ""),
+        ("24", "RCAS EXAM CELL", "192.168.7.42", 8, "", ""),
+        ("25", "CV RAMAN NEW NVR", "192.168.76.1", 64, "", ""),
+        ("26", "RCP EXAM CORRECTION ROOM NVR", "192.168.76.100", 8, "", ""),
+        ("27", "ADMISSIONCELL NEW NVR VOICE SUPPORT", "192.168.73.160", 16, "", ""),
+        ("28", "NOUS BUILDING ACCOUNTS DEPARTMENT DVR", "192.168.76.220", 8, "", ""),
+        ("29", "C-BLOCK EXTRATION BLOCK NVR", "192.168.78.1", 64, "", ""),
+        ("30", "RACE COURSE CIRCLE VIEW NVR", "192.168.1.100", 32, "", ""),
+        ("31", "ZIA CAMPUS NVR", "192.168.99.60", 32, "", ""),
+        ("32", "NXTGEN BUILDING NVR", "192.168.77.50", 64, "", ""),
+        ("33", "EMPTY NVR", "192.168.76.136", 32, "", ""),
+        ("34", "SEZ NEW NVR ( TEMPROVARY )", "192.168.0.144", 64, "", ""),
+        ("35", "SEZ NEW BUILDING 1", "192.168.0.191", 32, "", ""),
+        ("36", "SEZ NEW BUILDING 2", "192.168.0.252", 32, "", ""),
+    ]
+
+    oct_nvr_devices = [
+        ("1", "NEW NXXT PARKING GENERATOR ROOM NVR", "192.168.73.200", 32, "", ""),
+        ("2", "ICT R&D CAMERA NVR", "192.168.75.97", 32, "", ""),
+        ("3", "ALL FOOD COURT AND KITCHEN AND STORE", "192.168.75.99", 32, "", ""),
+        ("4", "OLD MAIN , B-BLOCK , R&D CENTER", "192.168.75.94", 32, "", ""),
+        ("5", "AIC", "192.168.74.100", 16, "", ""),
+        ("6", "LARSII NVR", "192.168.74.150", 32, "", ""),
+        ("7", "SEZ NEW BUILDING", "192.168.0.191 ( 192.168.0.1 )", 32, "", ""),
+        ("8", "SEZ NEW BUILDING 2", "192.168.0.252 ( 192.168.0.1 )", 32, "", ""),
+        ("9", "NEW PHARMACHY NVR", "192.168.72.149", 32, "", ""),
+        ("10", "VINAYAGAR KOVIL COMMON NVR", "192.168.78.150", 32, "", ""),
+        ("11", "KPM SCHOOL NVR ( NEW )", "192.168.74.240", 64, "", ""),
+        ("12", "RPS SCHOOL NEW NVR USE", "192.168.74.230", 64, "", ""),
+        ("13", "A BLOCK", "192.168.75.123", 64, "", ""),
+        ("14", "CHILLIES , WHITE BUILDING , KPM HOSTEL , KINGS 5 SITE", "192.168.73.100", 64, "", ""),
+        ("15", "ALL KINGS HOSTEL", "192.168.73.50", 64, "", ""),
+        ("16", "C BLOCK 1ST AND 2ND FLOOR NVR", "192.168.73.150", 64, "", ""),
+        ("17", "NEW CONTROLROOM MAIN NVR 1", "192.168.74.250", 64, "", ""),
+        ("18", "RCP & ADCE", "192.168.72.250", 64, "", ""),
+        ("19", "RCAS NEW NVR", "192.168.72.100", 64, "", ""),
+        ("20", "WESTEND HOSTEL NEW NVR", "192.168.72.200", 64, "", ""),
+        ("21", "RPS SCHOOL NEW NVR ( 1 )", "192.168.75.136", 64, "", ""),
+        ("22", "RPS SPORTS AREA NEW NVR", "192.168.72.142", 8, "", ""),
+        ("23", "PHARMACY EXAM PAPER CORRECTION ROOM", "192.168.72.143", 8, "", ""),
+        ("24", "C BLOCK 3RD AND 4TH FLOOR NVR", "192.168.74.222", 64, "", ""),
+        ("25", "DIVAS 1 & 2 HOSTEL NVR", "192.168.72.50", 64, "", ""),
+        ("26", "RCAS EXAM CELL", "192.168.7.42", 4, "", ""),
+        ("27", "CV RAMAN NEW NVR", "192.168.76.1", 64, "", ""),
+        ("28", "RCP EXAM CORRECTION ROOM NVR", "192.168.76.100", 4, "", ""),
+        ("29", "ADMISSIONCELL NEW NVR VOICE SUPPORT", "192.168.73.160", 16, "", ""),
+        ("30", "NOUS BUILDING ACCOUNTS DEPARTMENT DVR", "192.168.76.220", 6, "", ""),
+        ("31", "C-BLOCK EXTRATION BLOCK NVR", "192.168.78.1", 64, "", ""),
+        ("32", "RACE COURSE CIRCLE VIEW NVR", "192.168.1.100", 16, "", ""),
+        ("33", "ZIA CAMPUS NVR", "192.168.99.60", 32, "", ""),
+        ("34", "SEZ NEW NVR ( TEMPROVARY )", "192.168.0.144", 64, "", ""),
+        ("35", "NXTGEN BUILDING NVR", "10.99.240.2", 64, "", ""),
+        ("36", "NEW CONTROLROOM MAIN NVR 2", "192.168.73.250", 64, "", ""),
+        ("37", "GRANDHALL NVR ( OUTSIDE )", "192.168.77.151", 64, "", ""),
+        ("38", "GRANDHALL NVR ( INSIDE )", "192.168.77.150", 64, "", ""),
+        ("39", "RATHINAM FARM DVR", "192.168.1.101", 4, "", ""),
+        ("40", "B BLOCK NVR", "10.99.240.9", 64, "", ""),
+    ]
+
+    june_warden_devices = [
+        ("1", "WESTEND", "", 0, "IN", ""),
+        ("2", "WESTEND", "", 0, "OUT", ""),
+        ("3", "KINGS 1", "", 0, "IN", ""),
+        ("4", "KINGS 1", "", 0, "OUT", ""),
+        ("5", "DIVAS 2 HANDICAP DEVICE", "", 0, "IN", ""),
+        ("6", "DIVAS 2 HANDICAP DEVICE", "", 0, "OUT", ""),
+        ("7", "KPM", "", 0, "COMMON", ""),
+        ("8", "CHLLIES", "", 0, "COMMON", ""),
+        ("9", "KINGS 2", "", 0, "IN", ""),
+        ("10", "KINGS 2", "", 0, "OUT", ""),
+        ("11", "KINGS 3", "", 0, "IN", ""),
+        ("12", "KINGS 3", "", 0, "OUT", ""),
+        ("13", "CHLLIES", "", 0, "IN", ""),
+        ("14", "CHLLIES", "", 0, "OUT", ""),
+        ("16", "MASTER", "", 0, "COMMON", ""),
+        ("17", "DIVAS 2 ( 1 )", "", 0, "IN", ""),
+        ("18", "DIVAS 2 ( 2 )", "", 0, "IN", ""),
+        ("19", "DIVAS 2 ( 3 )", "", 0, "OUT", ""),
+        ("20", "DIVAS 2 ( 4 )", "", 0, "OUT", ""),
+        ("21", "KINGS 4", "", 0, "IN", ""),
+        ("22", "KINGS 4", "", 0, "OUT", ""),
+    ]
+
+    oct_warden_devices = [
+        ("1", "WESTEND", "", 0, "IN", ""),
+        ("2", "WESTEND", "", 0, "OUT", ""),
+        ("3", "KINGS 1", "", 0, "IN", ""),
+        ("4", "KINGS 1", "", 0, "OUT", ""),
+        ("5", "DIVAS 2 HANDICAP DEVICE", "", 0, "IN", ""),
+        ("6", "DIVAS 2 HANDICAP DEVICE", "", 0, "OUT", ""),
+        ("7", "KINGS 2", "", 0, "IN", ""),
+        ("8", "KINGS 2", "", 0, "OUT", ""),
+        ("9", "KINGS 3", "", 0, "IN", ""),
+        ("10", "KINGS 3", "", 0, "OUT", ""),
+        ("11", "CHLLIES", "", 0, "IN", ""),
+        ("12", "CHLLIES", "", 0, "OUT", ""),
+        ("13", "DIVAS 2 ( 1 )", "", 0, "IN", ""),
+        ("14", "DIVAS 2 ( 2 )", "", 0, "IN", ""),
+        ("15", "DIVAS 2 ( 3 )", "", 0, "OUT", ""),
+        ("16", "DIVAS 2 ( 4 )", "", 0, "OUT", ""),
+        ("17", "KINGS 4", "", 0, "IN", ""),
+        ("18", "KINGS 4", "", 0, "OUT", ""),
+    ]
+
+    june_zkteco_devices = [
+        ("1", "Master device", "192.168.91.80", 0, "192.168.91.80", "ZKTECO"),
+        ("2", "CLEAN4U", "192.168.3.97", 0, "192.168.3.97", "ZKTECO"),
+        ("3", "RCP & ADC", "192.168.3.252", 0, "192.168.3.252", "ZKTECO"),
+        ("4", "KPM security", "192.168.3.193", 0, "192.168.3.193", "ZKTECO"),
+        ("5", "Girls Gate Security", "192.168.3.177", 0, "192.168.3.177", "ZKTECO"),
+        ("6", "KPM SCHOOL", "192.168.3.150", 0, "192.168.3.150", "ZKTECO"),
+        ("7", "ADMIN BLOCK", "192.168.3.5", 0, "192.168.3.5", "ZKTECO"),
+        ("8", "AIC RAISE", "192.168.3.51", 0, "192.168.3.51", "ZKTECO"),
+        ("9", "MASTER", "192.168.3.100", 0, "192.168.3.100", "ZKTECO"),
+        ("10", "Accounts", "192.168.3.4", 0, "192.168.3.4", "ZKTECO"),
+        ("11", "RTC", "192.168.3.78", 0, "192.168.3.78", "ZKTECO"),
+        ("12", "C Block", "192.168.3.194", 0, "192.168.3.194", "ZKTECO"),
+        ("13", "Westend", "192.168.3.157", 0, "192.168.3.157", "ZKTECO"),
+        ("14", "RPS school", "192.168.15.253", 0, "192.168.15.253", "ZKTECO"),
+        ("15", "SEZ", "192.168.3.7", 0, "192.168.3.7", "ZKTECO"),
+        ("17", "ZIA", "192.168.99.5", 0, "192.168.99.5", "ZKTECO"),
+        ("17", "RCAS FOOD COURT", "192.168.3.186", 0, "192.168.3.186", "ZKTECO"),
+        ("18", "WESTEND DEVICE", "192.168.3.14", 0, "192.168.3.14", "ZKTECO"),
+        ("16", "RPS PARENT DEVICE", "192.168.3.101 ( temp )", 0, "192.168.3.101 ( temp )", "HIKVISION"),
+    ]
+
+    seq_zkteco_devices = [
+        (str(i), name, ip_addr, ch, direction, brand)
+        for i, (_, name, ip_addr, ch, direction, brand) in enumerate(june_zkteco_devices, start=1)
+    ]
+
+    # Each spec: (period_code, year, month, days_in_month, seed_tag, holidays_dict, catalog, row_date_filter_map)
+    month_specs = [
+        (
+            "2026-06", 2026, 6, 30, "june_2026_excel_seed", {},
+            {"nvr": june_nvr_devices, "warden": june_warden_devices, "zkteco": june_zkteco_devices},
+            {},
+        ),
+        (
+            "2026-08", 2026, 8, 31, "august_2026_excel_seed", {},
+            {"nvr": june_nvr_devices, "warden": june_warden_devices, "zkteco": june_zkteco_devices},
+            {},
+        ),
+        (
+            "2026-09", 2026, 9, 30, "september_2026_excel_seed", {},
+            {"nvr": june_nvr_devices, "warden": june_warden_devices, "zkteco": seq_zkteco_devices},
+            {},
+        ),
+        (
+            "2026-10", 2026, 10, 31, "october_2026_excel_seed",
+            {
+                date(2026, 10, 2): "PUBLIC HOLIDAY",
+                date(2026, 10, 19): "AYUTHA POOJA HOLIDAY",
+                date(2026, 10, 20): "SARASWATHY POOJA HOLIDAY",
+            },
+            {"nvr": oct_nvr_devices, "warden": oct_warden_devices, "zkteco": seq_zkteco_devices},
+            # In October NVR sheet, Oct 30 and Oct 31 have ticks only for rows 1..21; rows 22..40 remain pending.
+            {"nvr": lambda row_order, dt_val: dt_val < date(2026, 10, 30) or row_order <= 21},
+        ),
+    ]
+
+    conn = db.get_db_connection()
+    try:
+        summary = {}
+        with conn.cursor() as cur:
+            for pcode, yr, mo, dim, seed_tag, holidays_map, catalog, filters_map in month_specs:
+                first_dt = f"{yr:04d}-{mo:02d}-01"
+                cur.execute(
+                    """
+                    SELECT id FROM billing_periods
+                    WHERE module = 'cctv' AND (period_code = %s OR start_date = %s)
+                    ORDER BY id ASC LIMIT 1;
+                    """,
+                    (pcode, first_dt),
+                )
+                pr = cur.fetchone()
+                if not pr:
+                    summary[pcode] = "no_period"
+                    continue
+                pid = pr[0]
+
+                working_dates = [
+                    date(yr, mo, d)
+                    for d in range(1, dim + 1)
+                    if date(yr, mo, d).weekday() != 6 and date(yr, mo, d) not in holidays_map
+                ]
+
+                counts_seeded = {}
+                for ctype, dev_list in catalog.items():
+                    cur.execute(
+                        "SELECT COUNT(*) FROM cctv_checklist_devices WHERE period_id = %s AND checklist_type = %s;",
+                        (pid, ctype),
+                    )
+                    if cur.fetchone()[0] > 0:
+                        counts_seeded[ctype] = "existing"
+                        continue
+
+                    if holidays_map:
+                        execute_values(
+                            cur,
+                            """
+                            INSERT INTO cctv_checklist_holidays (period_id, checklist_type, holiday_date, label)
+                            VALUES %s
+                            ON CONFLICT (period_id, checklist_type, holiday_date) DO NOTHING;
+                            """,
+                            [(pid, ctype, h_dt, h_lbl) for h_dt, h_lbl in holidays_map.items()],
+                        )
+
+                    inserted_devices = []
+                    for idx, (sno, name, ip_addr, ch, direction, brand) in enumerate(dev_list, start=1):
+                        cur.execute(
+                            """
+                            INSERT INTO cctv_checklist_devices (
+                                period_id, checklist_type, row_order, sno, device_name,
+                                ip_address, channel_count, direction, brand, is_active
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE)
+                            RETURNING id;
+                            """,
+                            (pid, ctype, idx, sno, name, ip_addr, ch, direction, brand),
+                        )
+                        inserted_devices.append((idx, cur.fetchone()[0]))
+
+                    row_filter = filters_map.get(ctype)
+                    status_rows = [
+                        (pid, ctype, dev_id, dt_val, "ONLINE", "", seed_tag)
+                        for row_order, dev_id in inserted_devices
+                        for dt_val in working_dates
+                        if row_filter is None or row_filter(row_order, dt_val)
+                    ]
+                    if status_rows:
+                        execute_values(
+                            cur,
+                            """
+                            INSERT INTO cctv_checklist_daily_status (
+                                period_id, checklist_type, device_id, entry_date, status, remark, updated_by
+                            )
+                            VALUES %s
+                            ON CONFLICT (device_id, entry_date) DO NOTHING;
+                            """,
+                            status_rows,
+                        )
+                    counts_seeded[ctype] = (
+                        f"{len(inserted_devices)} devices x {len(working_dates)} working days ({len(status_rows)} online rows)"
+                    )
+                summary[pcode] = counts_seeded
+
+        conn.commit()
+        print(f"  [OK] CCTV NVR/Warden/ZKTeco Checklists Verified: {summary}")
     except Exception:
         try:
             conn.rollback()

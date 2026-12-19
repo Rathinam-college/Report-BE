@@ -7051,25 +7051,6 @@ def save_audit_nc_tracker(req: Dict[str, Any]):
         label = _check_audit_period_unlocked(int(period_id))
         items = req.get("rows") or []
 
-        # Validate mandatory End date (closed_date) when Status is Closed
-        missing_end_dates = []
-        for idx, it in enumerate(items, start=1):
-            dept = str(it.get("department") or "").strip()
-            if not dept:
-                continue
-            status_val = str(it.get("status") or "").strip()
-            end_dt_val = str(it.get("closed_date") or it.get("end_date") or "").strip()
-            if status_val.lower() == "closed" and not end_dt_val:
-                nc_label = str(it.get("nc_no") or f"Row {idx}").strip()
-                missing_end_dates.append(f"{dept} ({nc_label})")
-        if missing_end_dates:
-            sample = ", ".join(missing_end_dates[:5])
-            extra = f" and {len(missing_end_dates) - 5} more" if len(missing_end_dates) > 5 else ""
-            raise HTTPException(
-                status_code=400,
-                detail=f"End date is mandatory when Status is Closed. Missing for: {sample}{extra}.",
-            )
-
         conn = db.get_db_connection()
         try:
             with conn.cursor() as cur:

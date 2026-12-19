@@ -38,22 +38,39 @@ app.add_middleware(
 )
 
 # Subpath rewrite middleware: seamlessly supports deployment under rguedu.in/Report/api
-# Mount uploads static directory for monthly documents and bills
+# Primary media storage directory (all new uploads saved under backend/media/<dept>/...)
+media_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "media")
+os.makedirs(media_dir, exist_ok=True)
+app.mount("/media", StaticFiles(directory=media_dir), name="media")
+
+# Legacy uploads mount retained read-only for backward compatibility with older DB records
 uploads_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads")
 os.makedirs(uploads_dir, exist_ok=True)
 app.mount("/uploads", StaticFiles(directory=uploads_dir), name="uploads")
 FOOD_DASHBOARD_IMAGE_TOPIC = "Food Dashboard Images"
 
 
+def _safe_media_slug(value: Optional[str], fallback: str = "item", max_len: int = 40) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(value or "").strip()).strip("_").lower()
+    if not cleaned:
+        return fallback
+    return cleaned[:max_len].strip("_") or fallback
+
+
 def _resolve_uploaded_file_path(file_path: str):
-    if not file_path.startswith("/uploads/"):
+    if file_path.startswith("/media/"):
+        root_dir = media_dir
+        relative_path = file_path[len("/media/"):].replace("/", os.sep)
+    elif file_path.startswith("/uploads/"):
+        root_dir = uploads_dir
+        relative_path = file_path[len("/uploads/"):].replace("/", os.sep)
+    else:
         return None
 
-    relative_path = file_path[len("/uploads/"):].replace("/", os.sep)
-    uploads_root = os.path.realpath(uploads_dir)
-    local_path = os.path.realpath(os.path.join(uploads_root, relative_path))
+    real_root = os.path.realpath(root_dir)
+    local_path = os.path.realpath(os.path.join(real_root, relative_path))
     try:
-        if os.path.commonpath((uploads_root, local_path)) != uploads_root:
+        if os.path.commonpath((real_root, local_path)) != real_root:
             raise HTTPException(status_code=400, detail="Invalid uploaded file path")
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid uploaded file path")
@@ -67,6 +84,10 @@ async def rewrite_report_subpath(request: Request, call_next):
         request.scope["path"] = path.replace("/Report/api", "/api", 1)
     elif path.startswith("/report/api"):
         request.scope["path"] = path.replace("/report/api", "/api", 1)
+    elif path.startswith("/Report/media"):
+        request.scope["path"] = path.replace("/Report/media", "/media", 1)
+    elif path.startswith("/report/media"):
+        request.scope["path"] = path.replace("/report/media", "/media", 1)
     elif path.startswith("/Report/uploads"):
         request.scope["path"] = path.replace("/Report/uploads", "/uploads", 1)
     elif path.startswith("/report/uploads"):
@@ -7030,6 +7051,25 @@ def save_audit_nc_tracker(req: Dict[str, Any]):
         label = _check_audit_period_unlocked(int(period_id))
         items = req.get("rows") or []
 
+        # Validate mandatory End date (closed_date) when Status is Closed
+        missing_end_dates = []
+        for idx, it in enumerate(items, start=1):
+            dept = str(it.get("department") or "").strip()
+            if not dept:
+                continue
+            status_val = str(it.get("status") or "").strip()
+            end_dt_val = str(it.get("closed_date") or it.get("end_date") or "").strip()
+            if status_val.lower() == "closed" and not end_dt_val:
+                nc_label = str(it.get("nc_no") or f"Row {idx}").strip()
+                missing_end_dates.append(f"{dept} ({nc_label})")
+        if missing_end_dates:
+            sample = ", ".join(missing_end_dates[:5])
+            extra = f" and {len(missing_end_dates) - 5} more" if len(missing_end_dates) > 5 else ""
+            raise HTTPException(
+                status_code=400,
+                detail=f"End date is mandatory when Status is Closed. Missing for: {sample}{extra}.",
+            )
+
         conn = db.get_db_connection()
         try:
             with conn.cursor() as cur:
@@ -7038,6 +7078,7 @@ def save_audit_nc_tracker(req: Dict[str, Any]):
                     dept = str(it.get("department") or "").strip()
                     if not dept:
                         continue
+                    end_dt_val = str(it.get("closed_date") or it.get("end_date") or "").strip()
                     cur.execute(
                         """
                         INSERT INTO audit_nc_tracker (
@@ -7059,7 +7100,7 @@ def save_audit_nc_tracker(req: Dict[str, Any]):
                             str(it.get("corrective_action") or ""),
                             str(it.get("responsible_person") or ""),
                             str(it.get("target_date") or ""),
-                            str(it.get("closed_date") or ""),
+                            end_dt_val,
                             str(it.get("status") or "Open"),
                             str(it.get("remarks") or ""),
                         ),
@@ -7993,30 +8034,40 @@ async def upload_monthly_attachments(
 ):
     """
     Uploads one or more files (image, pdf, ppt, excel, doc) for a specific monthly entry.
-    Saves files to backend/uploads and records them in PostgreSQL monthly_attachments.
-    Food dashboard images are grouped under uploads/images/<year>/<month>.
+    Saves all files inside backend/media/<department>/... named with department and details,
+    and records them in PostgreSQL monthly_attachments.
     """
     try:
-        up_dir = uploads_dir
-        os.makedirs(up_dir, exist_ok=True)
+        mod_slug = _safe_media_slug(module, fallback="general")
+        branch_slug = _safe_media_slug(branch, fallback="common")
         topic_value = (topic or "").strip()
+        topic_slug = _safe_media_slug(topic_value, fallback="", max_len=30) if topic_value else ""
+
+        period_row = db.execute_query(
+            "SELECT period_code FROM billing_periods WHERE id = %s;",
+            (period_id,),
+            fetch_all=False
+        )
+        period_code = str(period_row["period_code"]) if period_row and period_row.get("period_code") else f"p{period_id}"
+        period_slug = _safe_media_slug(period_code, fallback=f"p{period_id}")
+
+        is_food_dashboard_img = (mod_slug == "food" and topic_value.casefold() == FOOD_DASHBOARD_IMAGE_TOPIC.casefold())
         image_folder = None
-        if module == "food" and topic_value.casefold() == FOOD_DASHBOARD_IMAGE_TOPIC.casefold():
-            period_row = db.execute_query(
-                "SELECT period_code FROM billing_periods WHERE id = %s;",
-                (period_id,),
-                fetch_all=False
-            )
+        year_folder = None
+        month_folder = None
+        if is_food_dashboard_img:
             if not period_row:
                 raise HTTPException(status_code=404, detail="Billing period not found")
             try:
                 period_date = datetime.strptime(str(period_row["period_code"]), "%Y-%m")
             except ValueError:
                 raise HTTPException(status_code=400, detail="Billing period must use a YYYY-MM month code")
-
             year_folder = period_date.strftime("%Y")
             month_folder = period_date.strftime("%B")
-            image_folder = os.path.join(up_dir, "images", year_folder, month_folder)
+            image_folder = os.path.join(media_dir, "food", "images", year_folder, month_folder)
+
+        attach_dir = os.path.join(media_dir, mod_slug, "attachments", period_slug)
+        os.makedirs(attach_dir, exist_ok=True)
 
         created_records = []
         conn = db.get_db_connection()
@@ -8025,16 +8076,20 @@ async def upload_monthly_attachments(
                 for file in files:
                     orig_name = file.filename or "attachment"
                     safe_name = re.sub(r'[^a-zA-Z0-9_.-]', '_', orig_name)
-                    unique_id = uuid.uuid4().hex[:10]
-                    saved_filename = f"{unique_id}_{safe_name}"
+                    unique_id = uuid.uuid4().hex[:8]
+                    parts = [mod_slug, branch_slug, period_slug]
+                    if topic_slug:
+                        parts.append(topic_slug)
+                    parts.append(unique_id)
+                    saved_filename = f"{'_'.join(parts)}_{safe_name}"
                     file_type = _detect_file_type(orig_name, is_link=False)
                     if image_folder and file_type == "image":
                         os.makedirs(image_folder, exist_ok=True)
                         file_dest_path = os.path.join(image_folder, saved_filename)
-                        relative_url = f"/uploads/images/{year_folder}/{month_folder}/{saved_filename}"
+                        relative_url = f"/media/food/images/{year_folder}/{month_folder}/{saved_filename}"
                     else:
-                        file_dest_path = os.path.join(up_dir, saved_filename)
-                        relative_url = f"/uploads/{saved_filename}"
+                        file_dest_path = os.path.join(attach_dir, saved_filename)
+                        relative_url = f"/media/{mod_slug}/attachments/{period_slug}/{saved_filename}"
 
                     content = await file.read()
                     file_size = len(content)
@@ -8571,7 +8626,7 @@ def get_attachment_presentation_slides(attachment_id: int):
             raise HTTPException(status_code=404, detail="Attachment not found")
 
         file_path = row.get("file_path", "")
-        if row.get("is_link") or not file_path.startswith("/uploads/"):
+        if row.get("is_link") or not file_path.startswith(("/media/", "/uploads/")):
             return {
                 "status": "external_link",
                 "attachment_id": attachment_id,
@@ -8895,9 +8950,9 @@ async def upload_master_sheets(
 ):
     mod = (module or "food").strip().lower()
     fy_code = (fiscal_year_code or "2026-2027").strip()[:20]
-    safe_fy = re.sub(r"[^a-zA-Z0-9_-]", "_", fy_code)
-    safe_mod = re.sub(r"[^a-zA-Z0-9_-]", "_", mod)
-    target_dir = os.path.join(uploads_dir, "master_sheets", safe_mod, safe_fy)
+    safe_fy = _safe_media_slug(fy_code, fallback="2026-2027")
+    safe_mod = _safe_media_slug(mod, fallback="food")
+    target_dir = os.path.join(media_dir, safe_mod, "master_sheets", safe_fy)
     os.makedirs(target_dir, exist_ok=True)
 
     try:
@@ -8907,13 +8962,18 @@ async def upload_master_sheets(
             with conn.cursor() as cur:
                 _ensure_master_sheet_table(cur)
                 fy_id = _resolve_or_create_fiscal_year_id(cur, fy_code)
+                title_slug = _safe_media_slug(title, fallback="", max_len=36) if (title or "").strip() else ""
                 for file in files:
                     orig_name = file.filename or "master_sheet.xlsx"
                     safe_name = re.sub(r"[^a-zA-Z0-9_.-]", "_", orig_name)
-                    unique_id = uuid.uuid4().hex[:10]
-                    saved_filename = f"{unique_id}_{safe_name}"
+                    unique_id = uuid.uuid4().hex[:8]
+                    name_parts = [safe_mod, "master_sheet", safe_fy]
+                    if title_slug:
+                        name_parts.append(title_slug)
+                    name_parts.append(unique_id)
+                    saved_filename = f"{'_'.join(name_parts)}_{safe_name}"
                     dest_path = os.path.join(target_dir, saved_filename)
-                    rel_url = f"/uploads/master_sheets/{safe_mod}/{safe_fy}/{saved_filename}"
+                    rel_url = f"/media/{safe_mod}/master_sheets/{safe_fy}/{saved_filename}"
 
                     content = await file.read()
                     file_size = len(content)

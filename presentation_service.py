@@ -18,8 +18,38 @@ import database as db
 router = APIRouter(prefix="/api/presentations", tags=["Presentations"])
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-UPLOADS_DIR = os.path.join(BASE_DIR, "uploads", "presentations")
-os.makedirs(UPLOADS_DIR, exist_ok=True)
+MEDIA_ROOT = os.path.join(BASE_DIR, "media")
+LEGACY_UPLOADS_DIR = os.path.join(BASE_DIR, "uploads", "presentations")
+os.makedirs(MEDIA_ROOT, exist_ok=True)
+
+
+def _safe_pres_slug(value: Optional[str], fallback: str = "item", max_len: int = 36) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(value or "").strip()).strip("_").lower()
+    if not cleaned:
+        return fallback
+    return cleaned[:max_len].strip("_") or fallback
+
+
+def _get_pres_media_dir(module: str = "food") -> str:
+    mod_slug = _safe_pres_slug(module, fallback="food")
+    d = os.path.join(MEDIA_ROOT, mod_slug, "presentations")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _find_pres_media_path(filename: str) -> Optional[str]:
+    safe = os.path.basename(filename)
+    if not safe:
+        return None
+    if os.path.isdir(MEDIA_ROOT):
+        for entry in os.listdir(MEDIA_ROOT):
+            candidate = os.path.join(MEDIA_ROOT, entry, "presentations", safe)
+            if os.path.isfile(candidate):
+                return candidate
+    legacy = os.path.join(LEGACY_UPLOADS_DIR, safe)
+    if os.path.isfile(legacy):
+        return legacy
+    return None
 
 ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"}
 ALLOWED_VIDEO_EXTS = {".mp4", ".webm", ".mov", ".m4v"}
@@ -529,9 +559,8 @@ def get_shared_presentation(share_token: str, request: Request):
 
 @router.get("/media/{filename}")
 def get_presentation_media(filename: str):
-    safe = os.path.basename(filename)
-    target = os.path.join(UPLOADS_DIR, safe)
-    if not os.path.exists(target):
+    target = _find_pres_media_path(filename)
+    if not target:
         raise HTTPException(status_code=404, detail="Media file not found")
     mime = mimetypes.guess_type(target)[0] or "application/octet-stream"
     return FileResponse(path=target, media_type=mime, content_disposition_type="inline")
@@ -862,8 +891,8 @@ def delete_presentation(presentation_id: int, request: Request):
             conn.commit()
 
             for fname in asset_files:
-                fpath = os.path.join(UPLOADS_DIR, os.path.basename(fname))
-                if os.path.exists(fpath):
+                fpath = _find_pres_media_path(fname)
+                if fpath and os.path.exists(fpath):
                     try:
                         os.remove(fpath)
                     except Exception:
@@ -1047,9 +1076,12 @@ async def upload_presentation_media(
                 if len(content) > MAX_MEDIA_BYTES:
                     raise HTTPException(status_code=400, detail=f"{orig_name} exceeds 50 MB size limit")
 
+                pres_mod_slug = _safe_pres_slug(pres.get("module"), fallback="food")
+                pres_title_slug = _safe_pres_slug(pres.get("title"), fallback="deck", max_len=30)
+                dest_dir = _get_pres_media_dir(pres_mod_slug)
                 safe_name = re.sub(r"[^a-zA-Z0-9_.-]", "_", orig_name)
-                saved_filename = f"{uuid.uuid4().hex[:12]}_{safe_name}"
-                dest_path = os.path.join(UPLOADS_DIR, saved_filename)
+                saved_filename = f"{pres_mod_slug}_pres{presentation_id}_{pres_title_slug}_{uuid.uuid4().hex[:8]}_{safe_name}"
+                dest_path = os.path.join(dest_dir, saved_filename)
                 with open(dest_path, "wb") as out_f:
                     out_f.write(content)
 
@@ -1101,14 +1133,14 @@ def _resolve_local_image_path(url: str) -> Optional[str]:
     for prefix in ("/Report/api/presentations/media/", "/api/presentations/media/"):
         if prefix in clean:
             fname = os.path.basename(clean.split(prefix, 1)[1])
-            p = os.path.join(UPLOADS_DIR, fname)
-            if os.path.exists(p):
+            p = _find_pres_media_path(fname)
+            if p:
                 return p
     for prefix in ("/Report/uploads/presentations/", "/uploads/presentations/"):
         if prefix in clean:
             fname = os.path.basename(clean.split(prefix, 1)[1])
-            p = os.path.join(UPLOADS_DIR, fname)
-            if os.path.exists(p):
+            p = _find_pres_media_path(fname)
+            if p:
                 return p
     return None
 

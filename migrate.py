@@ -1225,6 +1225,28 @@ MIGRATION_STEPS = [
             UNIQUE (period_id, checklist_type, holiday_date)
         );
         """
+    ),
+    (
+        "Asset Audit Point Observation Tracker (Mail Communication) Table",
+        """
+        CREATE TABLE IF NOT EXISTS asset_audit_observations (
+            id SERIAL PRIMARY KEY,
+            s_no INT NOT NULL DEFAULT 1,
+            institution VARCHAR(200) NOT NULL DEFAULT '',
+            floor_room VARCHAR(220) NOT NULL DEFAULT '',
+            issue_type TEXT NOT NULL DEFAULT '',
+            issue_category VARCHAR(80) NOT NULL DEFAULT 'Asset Transfer',
+            mail_date VARCHAR(40) NOT NULL DEFAULT '',
+            mail_date_iso DATE,
+            actions_taken TEXT NOT NULL DEFAULT '',
+            status VARCHAR(40) NOT NULL DEFAULT 'Communicated',
+            updated_by VARCHAR(100) NOT NULL DEFAULT '',
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_asset_audit_obs_date
+            ON asset_audit_observations(mail_date_iso, s_no, id);
+        """
     )
 ]
 
@@ -1327,6 +1349,11 @@ def run_migrations():
         seed_cctv_checklists_excel_months()
     except Exception as chk_e:
         print(f"  [WARNING] CCTV NVR/Warden/ZKTeco Checklist Seeding skipped: {chk_e}")
+
+    try:
+        seed_asset_audit_observations_initial_data()
+    except Exception as obs_e:
+        print(f"  [WARNING] Asset Audit Observation Tracker Seeding skipped: {obs_e}")
 
     return True
 
@@ -2854,6 +2881,64 @@ def seed_cctv_checklists_excel_months():
 
         conn.commit()
         print(f"  [OK] CCTV NVR/Warden/ZKTeco Checklists Verified: {summary}")
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        db.release_db_connection(conn)
+
+
+def seed_asset_audit_observations_initial_data():
+    """Seeds the 21 Mail Communication records from Asset audit point observation tracker.xlsx idempotently."""
+    from datetime import date
+
+    seed_rows = [
+        (1, "KPM School", "Ground Floor", "Asset Sticker Teared and pasted in Note and other Assets", "Sticker Tearing", "09.04.2026", date(2026, 4, 9), "Communicated Directly to Principal mam and through mail Confirmation", "Communicated"),
+        (2, "RCAS-Chanakya Block", "First Floor", "PG Management Board Room Stickers Teared and Pasted other items", "Sticker Tearing", "22.04.2026", date(2026, 4, 22), "Mail Communication given to Dhinakaran Sir and Footage record also given", "Communicated"),
+        (3, "New Next Gen Lab", "Second Floor", "Asset Sticker Tear from chair and pasted in cabin glass", "Sticker Tearing", "07.05.2026", date(2026, 5, 7), "Mail Communication given to Dhinakaran Sir and Footage record also given", "Communicated"),
+        (4, "RTC (A Block)", "Third Floor/Xperiential Learning Hub (Right Side)", "Asset Sticker Teared and Put in Floor", "Sticker Tearing", "07.05.2026", date(2026, 5, 7), "Mail Communication given to Jayabal Sir about this Issue About the issue With Photo Attachmen", "Communicated"),
+        (5, "C Block", "Examination Hall-1,Room-C-102", "Asset Sticker Teared and pasted in Door and Windows", "Sticker Tearing", "07.05.2026", date(2026, 5, 7), "Mail Communictaion Given to Sampath sir About the issue With Photo Attachment", "Communicated"),
+        (6, "C Block", "Examination Hall-1,Room-C-102", "Asset Sticker Teared and pasted in Door", "Sticker Tearing", "19.05.2026", date(2026, 5, 19), "Mail Communictaion Given to Sampath sir About the issue With Photo Attachment", "Communicated"),
+        (7, "RTC (A Block)", "All Floor", "Maintance and Replacement of Asset Movement Request not informed", "Uninformed Movement", "06.06.2026", date(2026, 6, 6), "Mail Communication given to Jayabal Sir And Gomathi Mam Block Incharges About the Issue", "Communicated"),
+        (8, "KPM School", "All Floor", "Maintance and Replacement of Asset Movement Request not informed", "Uninformed Movement", "06.06.2026", date(2026, 6, 6), "Mail Communication given to Principal and  And Kanimozhi Mam Block Incharges About the Issue", "Communicated"),
+        (9, "RCAS-Chanakya Block", "All Floor", "Maintance and Replacement of Asset Movement Request not informed", "Uninformed Movement", "06.06.2026", date(2026, 6, 6), "Mail Communication given to Block Incharges(Naga Muthu Mari and Priyadharasan) and Dhinakaran Sir", "Communicated"),
+        (10, "L-Building", "All Floor", "Maintance and Replacement of Asset Movement Request not informed", "Uninformed Movement", "06.06.2026", date(2026, 6, 6), "Mail Communication given to Block Incharges Umadevi Mam and Principal Sir", "Communicated"),
+        (11, "Cv Raman Block", "Second Floor", "Assset Stickers Teared and Pasted in Other Asset", "Sticker Tearing", "20.06.2026", date(2026, 6, 20), "Mail Communication given to Block Incharges(Naga Muthu Mari and Priyadharasan) and Dhinakaran Sir with photo attachement", "Communicated"),
+        (12, "RCAS-Chanakya Block", "Ground Floor&Yoga Hall", "Chairs has been Moved from Ground floor Chanakiya Block To yoga hall and chairs from yoga hall to old auditorium", "Asset Transfer", "22.06.2026", date(2026, 6, 22), "Mail Communication to Dhinakaran Sirand Direct visit to office and Informed to Block Incharge and Explained about this issue", "Communicated"),
+        (13, "Nous Building", "Ground Floor", "Accounts Total Asset transfer from Nous to Old VWR Building Without Asset Movement Approval", "Uninformed Movement", "23.06.2026", date(2026, 6, 23), "Mail Communication to Parimala Mam ,Accounts Manager and Block Incharge", "Communicated"),
+        (14, "Old Admission Block", "Second Floor", "Second Floor to First Floor", "Asset Transfer", "04.07.2026", date(2026, 7, 4), "Chairs Changed mail Communication Given to  Aravinth and to  Mr.Dhinakaran Sir and Block incharge", "Communicated"),
+        (15, "Chanakya Block", "Third Floor", "Chankya Block Room.No:312 to New Control Room BackSide", "Asset Transfer", "11.07.2026", date(2026, 7, 11), "Informed to Block Incharge Aravinth and he directly visted to New control room and seen the Assets and mail Communication Also Given to Mr.Dhinakaran Sir and Block incharge", "Communicated"),
+        (16, "Chanakya Block", "Third Floor", "Chankya Block Room.No:309 to 301", "Asset Transfer", "11.07.2026", date(2026, 7, 11), "Chairs Changed mail Communication Given to  Aravinth and to  Mr.Dhinakaran Sir and Block incharge", "Communicated"),
+        (17, "RTC (A Block)", "Ground Floor", "Podium Moved To Grand Hall Under Ground Without Information", "Uninformed Movement", "17.08.2026", date(2026, 8, 17), "Mail Communication given to Jayabal Sir And Gomathi Mam Block Incharges About the Issue", "Communicated"),
+        (18, "Westned Hostel", "All Floor", "Damaged Steel Cupboards Moved From Westned hostel to Grand hall underground", "Asset Transfer", "17.08.2026", date(2026, 8, 17), "Mail Communication given to Santhosh Sir And Azhagappan SirIncharges About the Issue", "Communicated"),
+        (19, "Westned Hostel,Kings", "Floor-1&Floor-3", "Fire Extinguishers Transfer to Store for Service from Hostels", "Service / Maintenance Transfer", "22.10.2026", date(2026, 10, 22), "Mail Communication Given to Azhagappan sir About the issue.", "Communicated"),
+        (20, "L-Building", "Floor-1", "Dual Desk,Boards,Steel Chairs(Phone Information only Given)", "Uninformed Movement", "26.10.2026", date(2026, 10, 26), "Mail Communication Given to Block Incharge Movement Request Want to give befor Asset Transfers.", "Communicated"),
+        (21, "Main-Store", "Ground Floor/Basement", "Steel Cot Taken From Main-Store-5", "Asset Transfer", "22.10.2026", date(2026, 10, 22), "Mail Communication Given to Kanappan Sir and What is the issue Sort-out .", "Communicated"),
+    ]
+
+    conn = db.get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM asset_audit_observations;")
+            if cur.fetchone()[0] > 0:
+                print("  [OK] Asset Audit Observation Tracker Verified (existing)")
+                return
+            for row in seed_rows:
+                cur.execute(
+                    """
+                    INSERT INTO asset_audit_observations (
+                        s_no, institution, floor_room, issue_type, issue_category,
+                        mail_date, mail_date_iso, actions_taken, status, updated_by
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'excel_seed');
+                    """,
+                    row,
+                )
+        conn.commit()
+        print(f"  [OK] Asset Audit Observation Tracker Seeded: {len(seed_rows)} rows")
     except Exception:
         try:
             conn.rollback()

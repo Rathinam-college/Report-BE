@@ -11539,6 +11539,220 @@ def copy_asset_audit_last_month(req: AssetAuditPeriodActionRequest):
 
 
 # ==============================================================================
+# ASSET AUDIT POINT OBSERVATION TRACKER (MAIL COMMUNICATION LOG)
+# ==============================================================================
+
+def _ensure_asset_audit_observations_table(cur):
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS asset_audit_observations (
+            id SERIAL PRIMARY KEY,
+            s_no INT NOT NULL DEFAULT 1,
+            institution VARCHAR(200) NOT NULL DEFAULT '',
+            floor_room VARCHAR(220) NOT NULL DEFAULT '',
+            issue_type TEXT NOT NULL DEFAULT '',
+            issue_category VARCHAR(80) NOT NULL DEFAULT 'Asset Transfer',
+            mail_date VARCHAR(40) NOT NULL DEFAULT '',
+            mail_date_iso DATE,
+            actions_taken TEXT NOT NULL DEFAULT '',
+            status VARCHAR(40) NOT NULL DEFAULT 'Communicated',
+            updated_by VARCHAR(100) NOT NULL DEFAULT '',
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_asset_audit_obs_date
+            ON asset_audit_observations(mail_date_iso, s_no, id);
+        """
+    )
+
+
+def _classify_asset_observation(issue_type: str) -> str:
+    txt = (issue_type or "").strip().lower()
+    if "tear" in txt or "sticker" in txt:
+        return "Sticker Tearing"
+    if "service" in txt or "fire extinguisher" in txt:
+        return "Service / Maintenance Transfer"
+    if "not informed" in txt or "without" in txt or "phone information" in txt:
+        return "Uninformed Movement"
+    return "Asset Transfer"
+
+
+def _parse_obs_mail_date(raw_val: Optional[str]):
+    s = str(raw_val or "").strip()
+    if not s:
+        return "", None
+    m_iso = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", s)
+    if m_iso:
+        try:
+            dt_obj = dt_date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+            return dt_obj.strftime("%d.%m.%Y"), dt_obj
+        except ValueError:
+            return s, None
+    m_dmy = re.match(r"^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$", s)
+    if m_dmy:
+        try:
+            dt_obj = dt_date(int(m_dmy.group(3)), int(m_dmy.group(2)), int(m_dmy.group(1)))
+            return dt_obj.strftime("%d.%m.%Y"), dt_obj
+        except ValueError:
+            return s, None
+    return s, None
+
+
+def _build_asset_observations_payload(cur):
+    cur.execute(
+        """
+        SELECT id, s_no, institution, floor_room, issue_type, issue_category,
+               mail_date, mail_date_iso, actions_taken, status, updated_by, updated_at
+        FROM asset_audit_observations
+        ORDER BY s_no ASC, id ASC;
+        """
+    )
+    rows = []
+    by_cat: Dict[str, int] = {}
+    by_inst: Dict[str, int] = {}
+    by_month: Dict[str, Dict[str, Any]] = {}
+    by_status: Dict[str, int] = {}
+    latest_iso = None
+    latest_display = ""
+
+    for r in cur.fetchall():
+        dt_iso = r[7].isoformat() if r[7] else None
+        if r[7] and (latest_iso is None or r[7] > latest_iso):
+            latest_iso = r[7]
+            latest_display = r[6] or r[7].strftime("%d.%m.%Y")
+        inst = (r[2] or "").strip() or "Unspecified"
+        cat = (r[5] or "").strip() or _classify_asset_observation(r[4] or "")
+        st = (r[9] or "").strip() or "Communicated"
+        rows.append({
+            "id": r[0],
+            "s_no": r[1],
+            "institution": r[2] or "",
+            "floor_room": r[3] or "",
+            "issue_type": r[4] or "",
+            "issue_category": cat,
+            "mail_date": r[6] or "",
+            "mail_date_iso": dt_iso,
+            "actions_taken": r[8] or "",
+            "status": st,
+            "updated_by": r[10] or "",
+            "updated_at": r[11].isoformat() if r[11] and hasattr(r[11], "isoformat") else None,
+        })
+        by_cat[cat] = by_cat.get(cat, 0) + 1
+        by_inst[inst] = by_inst.get(inst, 0) + 1
+        by_status[st] = by_status.get(st, 0) + 1
+        if r[7]:
+            mk = r[7].strftime("%Y-%m")
+            mlbl = r[7].strftime("%b'%y")
+            if mk not in by_month:
+                by_month[mk] = {"month_key": mk, "month_label": mlbl, "count": 0}
+            by_month[mk]["count"] += 1
+
+    months_sorted = [by_month[k] for k in sorted(by_month.keys())]
+    cats_sorted = [{"label": k, "value": v} for k, v in sorted(by_cat.items(), key=lambda kv: (-kv[1], kv[0]))]
+    insts_sorted = [{"label": k, "value": v} for k, v in sorted(by_inst.items(), key=lambda kv: (-kv[1], kv[0]))]
+    statuses_sorted = [{"label": k, "value": v} for k, v in sorted(by_status.items(), key=lambda kv: (-kv[1], kv[0]))]
+
+    return {
+        "status": "success",
+        "rows": rows,
+        "summary": {
+            "total": len(rows),
+            "institutions_count": len(by_inst),
+            "months_count": len(months_sorted),
+            "latest_mail_date": latest_display,
+            "by_category": cats_sorted,
+            "by_institution": insts_sorted,
+            "by_month": months_sorted,
+            "by_status": statuses_sorted,
+        },
+    }
+
+
+class AssetAuditObservationRowIn(BaseModel):
+    s_no: Optional[int] = None
+    institution: str = ""
+    floor_room: str = ""
+    issue_type: str = ""
+    issue_category: str = ""
+    mail_date: str = ""
+    actions_taken: str = ""
+    status: str = "Communicated"
+
+
+class AssetAuditObservationsSaveRequest(BaseModel):
+    rows: List[AssetAuditObservationRowIn] = []
+    updated_by: Optional[str] = ""
+
+
+@app.get("/api/asset-audit/observations")
+def get_asset_audit_observations():
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_asset_audit_observations_table(cur)
+                conn.commit()
+                return _build_asset_observations_payload(cur)
+        finally:
+            db.release_db_connection(conn)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/asset-audit/observations/save")
+def save_asset_audit_observations(req: AssetAuditObservationsSaveRequest):
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_asset_audit_observations_table(cur)
+                upd_by = (req.updated_by or "").strip()
+                cur.execute("DELETE FROM asset_audit_observations;")
+                saved_count = 0
+                for idx, row in enumerate(req.rows, start=1):
+                    inst = (row.institution or "").strip()
+                    issue = (row.issue_type or "").strip()
+                    actions = (row.actions_taken or "").strip()
+                    if not (inst or issue or actions):
+                        continue
+                    saved_count += 1
+                    fmt_date, iso_date = _parse_obs_mail_date(row.mail_date)
+                    cat = (row.issue_category or "").strip() or _classify_asset_observation(issue)
+                    st = (row.status or "").strip() or "Communicated"
+                    cur.execute(
+                        """
+                        INSERT INTO asset_audit_observations (
+                            s_no, institution, floor_room, issue_type, issue_category,
+                            mail_date, mail_date_iso, actions_taken, status, updated_by, updated_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP);
+                        """,
+                        (
+                            int(row.s_no or saved_count),
+                            inst,
+                            (row.floor_room or "").strip(),
+                            issue,
+                            cat,
+                            fmt_date,
+                            iso_date,
+                            actions,
+                            st,
+                            upd_by,
+                        ),
+                    )
+                conn.commit()
+                payload = _build_asset_observations_payload(cur)
+                payload["message"] = f"Saved {saved_count} observation tracker record(s)."
+                return payload
+        finally:
+            db.release_db_connection(conn)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ==============================================================================
 # FOOD FEEDBACK SUMMARY & MONTH-BY-MONTH TREND (ENTRY & DASHBOARD)
 # ==============================================================================
 

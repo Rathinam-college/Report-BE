@@ -1556,24 +1556,66 @@ def seed_audit_master_and_initial_data():
             nc_depts = [
                 (1, "KPM"),
                 (2, "RPS"),
-                (3, "RTC"),
-                (4, "Physio"),
-                (5, "RGU"),
-                (6, "Pharmacy"),
-                (7, "ZIA"),
-                (8, "TIPS"),
-                (9, "IT &CCTV"),
+                (3, "RGU"),
+                (4, "RTC"),
+                (5, "Pharmacy"),
+                (6, "Physio"),
+                (7, "TIPS"),
+                (8, "ZIA"),
+                (9, "HR"),
                 (10, "Stores"),
+                (11, "IT &CCTV"),
             ]
             for s_no, dept in nc_depts:
                 cur.execute(
                     """
                     INSERT INTO audit_master_departments (topic, s_no, department, default_auditees, default_criteria, default_cycle_no, display_order)
                     VALUES ('nc_tracker', %s, %s, '', 'NA Non-Conformity Tracker', '', %s)
-                    ON CONFLICT (topic, department) DO NOTHING;
+                    ON CONFLICT (topic, department) DO UPDATE SET
+                        s_no = EXCLUDED.s_no,
+                        display_order = EXCLUDED.display_order;
                     """,
                     (s_no, dept, s_no),
                 )
+
+            # Align existing audit_nc_tracker rows' s_no with the canonical 1..11 department order
+            cur.execute(
+                """
+                UPDATE audit_nc_tracker
+                SET s_no = CASE
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) = 'kpm' THEN 1
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) = 'rps' THEN 2
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) LIKE 'rgu%' THEN 3
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) LIKE 'rcas%' THEN 3
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) LIKE 'rtc%' THEN 4
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) LIKE '%pharmacy%' THEN 5
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) LIKE '%physio%' THEN 6
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) = 'tips' THEN 7
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) = 'zia' THEN 8
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) = 'hr' THEN 9
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) LIKE '%store%' THEN 10
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) LIKE '%sotre%' THEN 10
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) LIKE '%it&cctv%' THEN 11
+                    ELSE s_no
+                END
+                WHERE s_no IS DISTINCT FROM CASE
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) = 'kpm' THEN 1
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) = 'rps' THEN 2
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) LIKE 'rgu%' THEN 3
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) LIKE 'rcas%' THEN 3
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) LIKE 'rtc%' THEN 4
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) LIKE '%pharmacy%' THEN 5
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) LIKE '%physio%' THEN 6
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) = 'tips' THEN 7
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) = 'zia' THEN 8
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) = 'hr' THEN 9
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) LIKE '%store%' THEN 10
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) LIKE '%sotre%' THEN 10
+                    WHEN LOWER(REGEXP_REPLACE(TRIM(department), '\\s+', '', 'g')) LIKE '%it&cctv%' THEN 11
+                    ELSE s_no
+                END;
+                """
+            )
 
             # Ensure Audit module has its own billing_periods (Jun'26 - Oct'26)
             audit_months = [

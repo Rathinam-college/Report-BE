@@ -9292,7 +9292,79 @@ def _norm_purchase_label(text: Any) -> str:
     return " ".join(str(text or "").strip().lower().split())
 
 
+_PURCHASE_TEMPLATE_AUTHORS = {"", "team_b_template", "system_seed", "copied_last_month"}
+
+
+def _purchase_row_numeric(raw: Any) -> float:
+    s = str(raw if raw is not None else "").strip().replace(",", "")
+    if not s:
+        return 0.0
+    try:
+        return float(s)
+    except ValueError:
+        return 0.0
+
+
+def _dedup_purchase_rows(rows: List[Dict[str, Any]], key_field: str, value_field: str) -> List[Dict[str, Any]]:
+    """Keep one authoritative row per normalized key, preferring user-saved non-empty values and latest timestamp/id."""
+    if not rows:
+        return []
+    winners: Dict[str, tuple] = {}
+    order: List[str] = []
+    for idx, r in enumerate(rows):
+        norm_key = _norm_purchase_label(r.get(key_field))
+        k = norm_key if norm_key else f"__blank_{idx}"
+        author = str(r.get("updated_by") or "").strip().lower()
+        is_user_saved = 0 if author in _PURCHASE_TEMPLATE_AUTHORS else 1
+        raw_val = r.get(value_field)
+        has_val = 1 if (
+            str(raw_val if raw_val is not None else "").strip() not in ("", "0", "0.0", "0.00")
+            or (key_field == "department" and _purchase_row_numeric(r.get("po_count")) != 0)
+        ) else 0
+        ts = str(r.get("updated_at") or "")
+        rid = int(r.get("id") or idx)
+        score = (is_user_saved, has_val, ts, rid)
+        if k not in winners:
+            order.append(k)
+            winners[k] = (score, r)
+        elif score >= winners[k][0]:
+            winners[k] = (score, r)
+    return [winners[k][1] for k in order]
+
+
+def _detect_purchase_unit(rows: List[Dict[str, Any]], value_key: str, desc_filter: Optional[str] = None) -> str:
+    """Detect whether PO value fields are entered in INR Rupees (>=1000 scale) or Lakhs."""
+    max_val = 0.0
+    for r in rows or []:
+        if desc_filter and desc_filter not in _norm_purchase_label(r.get("description")):
+            continue
+        v = abs(_purchase_row_numeric(r.get(value_key)))
+        if v > max_val:
+            max_val = v
+    return "inr" if max_val >= 1000.0 else "lakh"
+
+
+def _purchase_rows_to_lakhs_if_rupees(rows: List[Dict[str, Any]], value_key: str, desc_filter: Optional[str] = None) -> List[Dict[str, Any]]:
+    if not rows or _detect_purchase_unit(rows, value_key, desc_filter=desc_filter) != "inr":
+        return rows
+    converted = []
+    for r in rows:
+        item = dict(r)
+        if not desc_filter or desc_filter in _norm_purchase_label(r.get("description")):
+            raw = str(r.get(value_key) or "").strip().replace(",", "")
+            try:
+                v = float(raw) if raw else 0.0
+                if v != 0:
+                    item[value_key] = round(v / 100000.0, 2) if value_key == "po_value_lakh" else str(round(v / 100000.0, 2))
+            except ValueError:
+                pass
+        converted.append(item)
+    return converted
+
+
 def _merge_purchase_summary1_teams(rows_a: List[Dict[str, Any]], rows_b: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    rows_a = _purchase_rows_to_lakhs_if_rupees(_dedup_purchase_rows(rows_a, "description", "qty_value"), "qty_value", desc_filter="po released value")
+    rows_b = _purchase_rows_to_lakhs_if_rupees(_dedup_purchase_rows(rows_b, "description", "qty_value"), "qty_value", desc_filter="po released value")
     if not rows_b:
         return [{**r, "team": "all"} for r in rows_a]
     if not rows_a:
@@ -9370,7 +9442,7 @@ def _fetch_purchase_summary_rows(cur, period_id: int, page_no: int = 1, team: st
         if item.get("updated_at"):
             item["updated_at"] = item["updated_at"].isoformat()
         out.append(item)
-    return out
+    return _dedup_purchase_rows(out, "description", "qty_value")
 
 
 def _sync_purchase_summary1_legacy(cur, period_id: int, page_no: int, team: str):
@@ -9406,19 +9478,19 @@ def _seed_purchase_period_from_last_month(cur, target_period_id: int, source_per
         return
 
     if norm_team == "B" and source_period_id is None:
-        cur.execute(
-            """
-            INSERT INTO purchase_summary1_team_b (
-                period_id, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by
-            )
-            SELECT %s, page_no, summary_name, row_order, s_no, description, '', uom, '', 'team_b_template'
-            FROM purchase_summary1_team_a
-            WHERE period_id = %s AND page_no = %s
-            ORDER BY row_order ASC, id ASC;
-            """,
-            (target_period_id, target_period_id, page_no),
-        )
-        if cur.rowcount == 0:
+        src_rows = _fetch_purchase_summary_rows(cur, target_period_id, page_no, team="A")
+        if src_rows:
+            for idx, sr in enumerate(src_rows, start=1):
+                cur.execute(
+                    """
+                    INSERT INTO purchase_summary1_team_b (
+                        period_id, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, '', %s, '', 'team_b_template');
+                    """,
+                    (target_period_id, page_no, sr.get("summary_name") or "Summary 1", idx, sr.get("s_no") or "", sr.get("description") or "", sr.get("uom") or ""),
+                )
+        else:
             for r_ord, s_no, desc, _qty_val, uom, _rem in PURCHASE_SUMMARY1_DEFAULTS:
                 cur.execute(
                     """
@@ -9454,19 +9526,28 @@ def _seed_purchase_period_from_last_month(cur, target_period_id: int, source_per
             src_id = r[0]
 
     if src_id:
-        cur.execute(
-            f"""
-            INSERT INTO {tbl} (
-                period_id, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by
-            )
-            SELECT %s, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, 'copied_last_month'
-            FROM {tbl}
-            WHERE period_id = %s AND page_no = %s
-            ORDER BY row_order ASC, id ASC;
-            """,
-            (target_period_id, src_id, page_no),
-        )
-        if cur.rowcount > 0:
+        src_rows = _fetch_purchase_summary_rows(cur, src_id, page_no, team=norm_team)
+        if src_rows:
+            for idx, sr in enumerate(src_rows, start=1):
+                cur.execute(
+                    f"""
+                    INSERT INTO {tbl} (
+                        period_id, page_no, summary_name, row_order, s_no, description, qty_value, uom, remarks, updated_by
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'copied_last_month');
+                    """,
+                    (
+                        target_period_id,
+                        page_no,
+                        sr.get("summary_name") or "Summary 1",
+                        idx,
+                        sr.get("s_no") or "",
+                        sr.get("description") or "",
+                        str(sr.get("qty_value") if sr.get("qty_value") is not None else ""),
+                        sr.get("uom") or "",
+                        sr.get("remarks") or "",
+                    ),
+                )
             _sync_purchase_summary1_legacy(cur, target_period_id, page_no, norm_team)
             return
 
@@ -9506,6 +9587,7 @@ class PurchaseCopyLastMonthRequest(BaseModel):
     page_no: int = 1
     team: str = "A"
     user_id: Optional[int] = None
+    updated_by: Optional[str] = ""
 
 
 def _check_purchase_team_permission(cur, user_id: Optional[int], team: str):
@@ -9571,6 +9653,8 @@ def get_purchase_summary1(
     page_no: int = 1,
     team: str = "all",
     include_template: bool = False,
+    unit: str = "raw",
+    user_id: Optional[int] = None,
 ):
     try:
         conn = db.get_db_connection()
@@ -9578,6 +9662,9 @@ def get_purchase_summary1(
             with conn.cursor() as cur:
                 _ensure_purchase_tables(cur)
                 norm_team = _normalize_purchase_team(team, allow_all=True)
+                if user_id is not None and norm_team in ("A", "B"):
+                    _check_purchase_team_permission(cur, user_id, norm_team)
+                want_lakhs = str(unit or "raw").strip().lower() in ("lakh", "lakhs", "l") or norm_team == "all"
                 cur.execute(
                     """
                     SELECT id, period_code, period_label, start_date, end_date, is_closed
@@ -9612,16 +9699,27 @@ def get_purchase_summary1(
                     if previous_period:
                         previous_rows = _fetch_purchase_summary_rows(cur, previous_period["id"], page_no, team=norm_team)
 
+                raw_unit = "lakh" if norm_team == "all" else _detect_purchase_unit(rows, "qty_value", desc_filter="po released value")
+                if want_lakhs:
+                    rows = _purchase_rows_to_lakhs_if_rupees(rows, "qty_value", desc_filter="po released value")
+                    previous_rows = _purchase_rows_to_lakhs_if_rupees(previous_rows, "qty_value", desc_filter="po released value")
+
                 all_rows = {}
                 if period_id is None and periods:
                     for p in periods:
-                        all_rows[str(p["id"])] = _fetch_purchase_summary_rows(cur, p["id"], page_no, team=norm_team)
+                        p_rows = _fetch_purchase_summary_rows(cur, p["id"], page_no, team=norm_team)
+                        if want_lakhs:
+                            p_rows = _purchase_rows_to_lakhs_if_rupees(p_rows, "qty_value", desc_filter="po released value")
+                        all_rows[str(p["id"])] = p_rows
 
                 return {
                     "status": "ok",
                     "period_id": target_pid,
                     "page_no": page_no,
                     "team": norm_team,
+                    "value_unit": "lakh" if want_lakhs else raw_unit,
+                    "raw_unit": raw_unit,
+                    "team_units": {"A": "lakh", "B": "inr"},
                     "summary_name": "Summary 1",
                     "periods": periods,
                     "rows": rows,
@@ -9631,6 +9729,8 @@ def get_purchase_summary1(
                 }
         finally:
             db.release_db_connection(conn)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -9651,12 +9751,22 @@ def save_purchase_summary1(req: PurchaseSummarySaveRequest):
                 if pr[0]:
                     raise HTTPException(status_code=403, detail="This billing period is locked.")
 
+                # Deduplicate incoming rows by normalized description (last entry wins)
+                dedup_map: Dict[str, Any] = {}
+                dedup_order: List[str] = []
+                for idx, row in enumerate(req.rows):
+                    dk = _norm_purchase_label(row.description) or f"__blank_{idx}"
+                    if dk not in dedup_map:
+                        dedup_order.append(dk)
+                    dedup_map[dk] = row
+                unique_rows = [dedup_map[k] for k in dedup_order]
+
                 tbl = _get_purchase_summary1_team_table(norm_team)
                 cur.execute(
                     f"DELETE FROM {tbl} WHERE period_id = %s AND page_no = %s;",
                     (req.period_id, req.page_no),
                 )
-                for idx, row in enumerate(req.rows, start=1):
+                for idx, row in enumerate(unique_rows, start=1):
                     cur.execute(
                         f"""
                         INSERT INTO {tbl} (
@@ -9842,6 +9952,8 @@ def _ensure_purchase_summary2_table(cur):
 
 
 def _merge_purchase_summary2_teams(rows_a: List[Dict[str, Any]], rows_b: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    rows_a = _purchase_rows_to_lakhs_if_rupees(_dedup_purchase_rows(rows_a, "department", "po_value_lakh"), "po_value_lakh")
+    rows_b = _purchase_rows_to_lakhs_if_rupees(_dedup_purchase_rows(rows_b, "department", "po_value_lakh"), "po_value_lakh")
     if not rows_b:
         return [{**r, "team": "all"} for r in rows_a]
     if not rows_a:
@@ -9904,7 +10016,7 @@ def _fetch_purchase_summary2_rows(cur, period_id: int, team: str = "all"):
         if item.get("updated_at"):
             item["updated_at"] = item["updated_at"].isoformat()
         out.append(item)
-    return out
+    return _dedup_purchase_rows(out, "department", "po_value_lakh")
 
 
 def _sync_purchase_summary2_legacy(cur, period_id: int, team: str):
@@ -9940,19 +10052,19 @@ def _seed_purchase_summary2_from_last_month(cur, target_period_id: int, source_p
         return
 
     if norm_team == "B" and source_period_id is None:
-        cur.execute(
-            """
-            INSERT INTO purchase_summary2_team_b (
-                period_id, row_order, sl, department, po_count, po_value_lakh, updated_by
-            )
-            SELECT %s, row_order, sl, department, 0, 0, 'team_b_template'
-            FROM purchase_summary2_team_a
-            WHERE period_id = %s
-            ORDER BY row_order ASC, id ASC;
-            """,
-            (target_period_id, target_period_id),
-        )
-        if cur.rowcount == 0:
+        src_rows = _fetch_purchase_summary2_rows(cur, target_period_id, team="A")
+        if src_rows:
+            for idx, sr in enumerate(src_rows, start=1):
+                cur.execute(
+                    """
+                    INSERT INTO purchase_summary2_team_b (
+                        period_id, row_order, sl, department, po_count, po_value_lakh, updated_by
+                    )
+                    VALUES (%s, %s, %s, %s, 0, 0, 'team_b_template');
+                    """,
+                    (target_period_id, idx, sr.get("sl") or str(idx), sr.get("department") or ""),
+                )
+        else:
             for r_ord, sl, dept, _po_cnt, _po_val in PURCHASE_SUMMARY2_DEFAULTS:
                 cur.execute(
                     """
@@ -9988,19 +10100,25 @@ def _seed_purchase_summary2_from_last_month(cur, target_period_id: int, source_p
             src_id = r[0]
 
     if src_id:
-        cur.execute(
-            f"""
-            INSERT INTO {tbl} (
-                period_id, row_order, sl, department, po_count, po_value_lakh, updated_by
-            )
-            SELECT %s, row_order, sl, department, po_count, po_value_lakh, 'copied_last_month'
-            FROM {tbl}
-            WHERE period_id = %s
-            ORDER BY row_order ASC, id ASC;
-            """,
-            (target_period_id, src_id),
-        )
-        if cur.rowcount > 0:
+        src_rows = _fetch_purchase_summary2_rows(cur, src_id, team=norm_team)
+        if src_rows:
+            for idx, sr in enumerate(src_rows, start=1):
+                cur.execute(
+                    f"""
+                    INSERT INTO {tbl} (
+                        period_id, row_order, sl, department, po_count, po_value_lakh, updated_by
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, 'copied_last_month');
+                    """,
+                    (
+                        target_period_id,
+                        idx,
+                        sr.get("sl") or str(idx),
+                        sr.get("department") or "",
+                        float(sr.get("po_count") or 0),
+                        round(float(sr.get("po_value_lakh") or 0), 2),
+                    ),
+                )
             _sync_purchase_summary2_legacy(cur, target_period_id, norm_team)
             return
 
@@ -10056,6 +10174,8 @@ def get_purchase_summary2(
     period_id: Optional[int] = None,
     team: str = "all",
     include_template: bool = False,
+    unit: str = "raw",
+    user_id: Optional[int] = None,
 ):
     try:
         conn = db.get_db_connection()
@@ -10063,6 +10183,9 @@ def get_purchase_summary2(
             with conn.cursor() as cur:
                 _ensure_purchase_summary2_table(cur)
                 norm_team = _normalize_purchase_team(team, allow_all=True)
+                if user_id is not None and norm_team in ("A", "B"):
+                    _check_purchase_team_permission(cur, user_id, norm_team)
+                want_lakhs = str(unit or "raw").strip().lower() in ("lakh", "lakhs", "l") or norm_team == "all"
                 cur.execute(
                     """
                     SELECT id, period_code, period_label, start_date, end_date, is_closed
@@ -10096,19 +10219,33 @@ def get_purchase_summary2(
                     if previous_period:
                         previous_rows = _fetch_purchase_summary2_rows(cur, previous_period["id"], team=norm_team)
 
+                raw_unit = "lakh" if norm_team == "all" else _detect_purchase_unit(rows, "po_value_lakh")
+                if want_lakhs:
+                    rows = _purchase_rows_to_lakhs_if_rupees(rows, "po_value_lakh")
+                    previous_rows = _purchase_rows_to_lakhs_if_rupees(previous_rows, "po_value_lakh")
+
+                effective_unit = "lakh" if want_lakhs else raw_unit
                 total_count = sum(float(r.get("po_count") or 0) for r in rows)
-                total_value = round(sum(float(r.get("po_value_lakh") or 0) for r in rows), 2)
+                raw_sum = round(sum(float(r.get("po_value_lakh") or 0) for r in rows), 2)
+                total_lakh = raw_sum if effective_unit == "lakh" else round(raw_sum / 100000.0, 2)
+                total_inr = raw_sum if effective_unit == "inr" else round(raw_sum * 100000.0, 2)
 
                 all_rows = {}
                 if period_id is None and periods:
                     for p in periods:
-                        all_rows[str(p["id"])] = _fetch_purchase_summary2_rows(cur, p["id"], team=norm_team)
+                        p_rows = _fetch_purchase_summary2_rows(cur, p["id"], team=norm_team)
+                        if want_lakhs:
+                            p_rows = _purchase_rows_to_lakhs_if_rupees(p_rows, "po_value_lakh")
+                        all_rows[str(p["id"])] = p_rows
 
                 return {
                     "status": "ok",
                     "period_id": target_pid,
                     "page_no": 2,
                     "team": norm_team,
+                    "value_unit": effective_unit,
+                    "raw_unit": raw_unit,
+                    "team_units": {"A": "lakh", "B": "inr"},
                     "summary_name": "Summary 2",
                     "periods": periods,
                     "rows": rows,
@@ -10116,12 +10253,15 @@ def get_purchase_summary2(
                     "previous_rows": previous_rows,
                     "grand_total": {
                         "po_count": total_count,
-                        "po_value_lakh": total_value,
+                        "po_value_lakh": total_lakh,
+                        "po_value_inr": total_inr,
                     },
                     "all_rows": all_rows,
                 }
         finally:
             db.release_db_connection(conn)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -10142,12 +10282,22 @@ def save_purchase_summary2(req: PurchaseSummary2SaveRequest):
                 if pr[0]:
                     raise HTTPException(status_code=403, detail="This billing period is locked.")
 
+                # Deduplicate incoming rows by normalized department (last entry wins)
+                dedup_map: Dict[str, Any] = {}
+                dedup_order: List[str] = []
+                for idx, row in enumerate(req.rows):
+                    dk = _norm_purchase_label(row.department) or f"__blank_{idx}"
+                    if dk not in dedup_map:
+                        dedup_order.append(dk)
+                    dedup_map[dk] = row
+                unique_rows = [dedup_map[k] for k in dedup_order]
+
                 tbl = _get_purchase_summary2_team_table(norm_team)
                 cur.execute(
                     f"DELETE FROM {tbl} WHERE period_id = %s;",
                     (req.period_id,),
                 )
-                for idx, row in enumerate(req.rows, start=1):
+                for idx, row in enumerate(unique_rows, start=1):
                     cur.execute(
                         f"""
                         INSERT INTO {tbl} (

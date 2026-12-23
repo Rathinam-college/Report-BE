@@ -2255,7 +2255,7 @@ def get_matrix(module: str = "food", branch: Optional[str] = None):
         transport_branch_budgets = {}
         if module in ("transport", "all", None):
             try:
-                t_budgets_rows = db.execute_query("SELECT * FROM transport_budget_tracking ORDER BY branch, display_order ASC;")
+                t_budgets_rows = db.execute_query("SELECT * FROM transport_budget_tracking ORDER BY branch, display_order ASC, id ASC;")
                 for r in t_budgets_rows:
                     b = r.get("branch")
                     if b not in transport_branch_budgets:
@@ -2279,6 +2279,8 @@ def get_matrix(module: str = "food", branch: Optional[str] = None):
                         transport_branch_budgets[b]["sanctioned"] = item["amount"]
                     elif "emi" in str(item["param"] or "").lower():
                         transport_branch_budgets[b]["emiSanctioned"] = transport_branch_budgets[b].get("emiSanctioned", 0.0) + item["amount"]
+                for b_key, b_obj in transport_branch_budgets.items():
+                    b_obj["lineItems"].sort(key=lambda it: (_transport_budget_canonical_rank(b_key, it.get("param"), it.get("isTotal")), int(it.get("order") or 999), int(it.get("id") or 0)))
             except Exception as tbe:
                 print(f"[Transport Budget Matrix Query Notice] {tbe}")
 
@@ -5449,6 +5451,38 @@ def get_transport_branches():
         ]
     }
 
+def _transport_budget_canonical_rank(branch: Optional[str], param_name: Optional[str], is_total: bool = False) -> int:
+    b = str(branch or "").strip().lower()
+    p = str(param_name or "").strip().lower()
+    if is_total or p == "total expenses":
+        return 9 if b == "university" else 7
+    if "emi" in p:
+        return 10 if b == "university" else 8
+    if "fuel" in p:
+        return 1
+    if p.startswith("fc") or " fc " in p:
+        return 2
+    if "statutory" in p:
+        return 3
+    if "repair" in p or "maintenance" in p:
+        return 4
+    if b == "university":
+        if "cctv" in p:
+            return 5
+        if "parking" in p or "fastag" in p:
+            return 6
+        if "employee" in p or "driver" in p:
+            return 7
+        if "other" in p:
+            return 8
+    else:
+        if "other" in p:
+            return 5
+        if "employee" in p or "driver" in p:
+            return 6
+    return 50
+
+
 @app.get("/api/transport/budget-tracking")
 def get_transport_budget_tracking(branch: Optional[str] = None):
     """
@@ -5460,7 +5494,7 @@ def get_transport_budget_tracking(branch: Optional[str] = None):
         if branch and branch != "all":
             sql += " WHERE branch = %s"
             params.append(branch)
-        sql += " ORDER BY branch, display_order ASC;"
+        sql += " ORDER BY branch, display_order ASC, id ASC;"
         
         rows = db.execute_query(sql, tuple(params) if params else None)
         
@@ -5488,6 +5522,8 @@ def get_transport_budget_tracking(branch: Optional[str] = None):
                 budgets[b]["sanctioned"] = item["amount"]
             elif "emi" in str(item["param"] or "").lower():
                 budgets[b]["emiSanctioned"] = budgets[b].get("emiSanctioned", 0.0) + item["amount"]
+        for b_key, b_obj in budgets.items():
+            b_obj["lineItems"].sort(key=lambda it: (_transport_budget_canonical_rank(b_key, it.get("param"), it.get("isTotal")), int(it.get("order") or 999), int(it.get("id") or 0)))
                 
         return {
             "status": "success",

@@ -1247,6 +1247,16 @@ MIGRATION_STEPS = [
         CREATE INDEX IF NOT EXISTS idx_asset_audit_obs_date
             ON asset_audit_observations(mail_date_iso, s_no, id);
         """
+    ),
+    (
+        "Transport Vehicle Route Column Across All 5 Fleet Tables",
+        """
+        ALTER TABLE transport_vehicle_entries ADD COLUMN IF NOT EXISTS route VARCHAR(255) NOT NULL DEFAULT '';
+        ALTER TABLE transport_vehicles_university ADD COLUMN IF NOT EXISTS route VARCHAR(255) NOT NULL DEFAULT '';
+        ALTER TABLE transport_vehicles_rps ADD COLUMN IF NOT EXISTS route VARCHAR(255) NOT NULL DEFAULT '';
+        ALTER TABLE transport_vehicles_kpm ADD COLUMN IF NOT EXISTS route VARCHAR(255) NOT NULL DEFAULT '';
+        ALTER TABLE transport_vehicles_common ADD COLUMN IF NOT EXISTS route VARCHAR(255) NOT NULL DEFAULT '';
+        """
     )
 ]
 
@@ -1354,6 +1364,11 @@ def run_migrations():
         seed_asset_audit_observations_initial_data()
     except Exception as obs_e:
         print(f"  [WARNING] Asset Audit Observation Tracker Seeding skipped: {obs_e}")
+
+    try:
+        seed_university_vehicle_routes()
+    except Exception as rt_e:
+        print(f"  [WARNING] University Vehicle Route Seeding skipped: {rt_e}")
 
     return True
 
@@ -2981,6 +2996,103 @@ def seed_asset_audit_observations_initial_data():
                 )
         conn.commit()
         print(f"  [OK] Asset Audit Observation Tracker Seeded: {len(seed_rows)} rows")
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        db.release_db_connection(conn)
+
+
+def seed_university_vehicle_routes():
+    """Seeds the 39 University bus routes into blank route cells only (never overwrites user edits)."""
+    import re
+
+    route_map = {
+        "TN99Q3209": "GOMANGALAM-POLLACHI",
+        "TN99Q4686": "Tirupur - Avinashi",
+        "TN99Q4696": "TIRUPPUR OBS-KARANAMPETTAI",
+        "TN99P2487": "Palladam",
+        "TN99S0255": "THUDIYALUR HOUSING UNIT",
+        "TN99S0271": "PERIYANICKENPALAYAM",
+        "TN99S0216": "Vadavali-saibaba colony",
+        "TN99S0281": "Ondipudur-Pattanam by pass-Karpagam signal",
+        "TN99S0240": "Veerakeralam Vadavalli",
+        "TN99S0250": "Peelamedu-Sitra-ESI-Singanallur-Ramanathapuram",
+        "TN99P2496": "VADAKKANCHERRY",
+        "TN99X2669": "POSTAL COLONY-KOVAIPUDUR",
+        "TN99X2253": "KOOTHAMPALAYAM-TIRUPUR NBS",
+        "TN99X5181": "NEGAMAM",
+        "TN99Z5467": "ALANTHURAI",
+        "TN99Z5446": "AVINASHI",
+        "TN99Z5641": "NEMMEARA",
+        "TN99AC2166": "Singanallur",
+        "TN99AC2193": "UDUMALAI",
+        "TN99AC2145": "AVINASHI",
+        "TN38DF6179": "Peelamedu",
+        "TN99AC8283": "ERICHANAMPATTI",
+        "TN99AC8235": "UTHUKULI",
+        "TN99AE7809": "TIRUPUR (OLD BUS)",
+        "TN99AE7805": "KURICHIKOTTAI",
+        "TN99AE7833": "Tirupur(Kanakkampalayam)",
+        "TN99AE7844": "METTUPALAYAM",
+        "TN99AE7886": "TIRUPUR(OLD BUS)",
+        "TN99AE7880": "ODAYAKULAM",
+        "TN99AF1273": "POLLACHI",
+        "TN99AK4313": "METTUPALAYAM",
+        "TN99AK4338": "Peelamedu",
+        "TN99AK3496": "UDAYAMPALAYAM-SARAVANAMPATTI",
+        "TN99AK3414": "Kanakampalayam-Tirupur New Bus Stand",
+        "TN99AC3414": "Kanakampalayam-Tirupur New Bus Stand",
+        "TN99AK3495": "Avinashi-Thirupur Old Bus stand",
+        "TN99S0261": "Spare",
+        "TN99AK4324": "Ooty",
+        "TN99AK4357": "Ooty",
+        "TN99AK6188": "Ooty",
+    }
+
+    def norm_key(v_no):
+        s = re.sub(r"[^A-Z0-9]", "", str(v_no or "").upper())
+        s = re.sub(r"OOTY$", "", s)
+        s = re.sub(r"AC$", "", s)
+        return s
+
+    conn = db.get_db_connection()
+    try:
+        updated_main = 0
+        updated_uni = 0
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, vehicle_no
+                FROM transport_vehicle_entries
+                WHERE LOWER(branch) = 'university' AND TRIM(COALESCE(route, '')) = '';
+                """
+            )
+            for row_id, v_no in cur.fetchall():
+                rt = route_map.get(norm_key(v_no))
+                if rt:
+                    cur.execute("UPDATE transport_vehicle_entries SET route = %s WHERE id = %s;", (rt, row_id))
+                    updated_main += cur.rowcount
+
+            cur.execute("SELECT to_regclass('public.transport_vehicles_university');")
+            if cur.fetchone()[0]:
+                cur.execute(
+                    """
+                    SELECT id, vehicle_no
+                    FROM transport_vehicles_university
+                    WHERE TRIM(COALESCE(route, '')) = '';
+                    """
+                )
+                for row_id, v_no in cur.fetchall():
+                    rt = route_map.get(norm_key(v_no))
+                    if rt:
+                        cur.execute("UPDATE transport_vehicles_university SET route = %s WHERE id = %s;", (rt, row_id))
+                        updated_uni += cur.rowcount
+        conn.commit()
+        print(f"  [OK] University Vehicle Routes Verified (updated main={updated_main}, uni={updated_uni})")
     except Exception:
         try:
             conn.rollback()

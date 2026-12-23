@@ -5840,11 +5840,11 @@ def _clone_transport_vehicles_to_period(cur, source_period_id: int, target_perio
     cur.execute(
         """
         INSERT INTO transport_vehicle_entries (
-            period_id, branch, vehicle_no, make, model, display_order, remarks,
+            period_id, branch, vehicle_no, make, model, route, display_order, remarks,
             fuel_expenses, fc_cost, statutory_cost, repair_maintenance, parking_fastag,
             cctv_replacement, employee_cost, other_cost, total_expenses, diesel_litres, km_run, mileage
         )
-        SELECT %s, %s, vehicle_no, make, model, display_order, remarks,
+        SELECT %s, %s, vehicle_no, make, model, COALESCE(route, ''), display_order, remarks,
             0.0, 0.0, 0.0, 0.0, 0.0,
             0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
         FROM transport_vehicle_entries
@@ -6088,6 +6088,7 @@ def get_transport_vehicles(period_id: Optional[str] = None, branch: Optional[str
                            MAX(tve.vehicle_no) AS vehicle_no,
                            MAX(tve.make) AS make,
                            MAX(tve.model) AS model,
+                           MAX(NULLIF(TRIM(COALESCE(tve.route, '')), '')) AS route,
                            SUM(tve.fuel_expenses) AS fuel_expenses,
                            SUM(tve.fc_cost) AS fc_cost,
                            SUM(tve.statutory_cost) AS statutory_cost,
@@ -6114,6 +6115,7 @@ def get_transport_vehicles(period_id: Optional[str] = None, branch: Optional[str
                            MAX(tve.vehicle_no) AS vehicle_no,
                            MAX(tve.make) AS make,
                            MAX(tve.model) AS model,
+                           MAX(NULLIF(TRIM(COALESCE(tve.route, '')), '')) AS route,
                            SUM(tve.fuel_expenses) AS fuel_expenses,
                            SUM(tve.fc_cost) AS fc_cost,
                            SUM(tve.statutory_cost) AS statutory_cost,
@@ -6289,7 +6291,7 @@ def get_transport_vehicles(period_id: Optional[str] = None, branch: Optional[str
         if b_filter == "all":
             rows = db.execute_query(
                 """
-                SELECT id, period_id, branch, vehicle_no, make, model, 
+                SELECT id, period_id, branch, vehicle_no, make, model, COALESCE(route, '') AS route,
                        fuel_expenses, fc_cost, statutory_cost, repair_maintenance, 
                        parking_fastag, cctv_replacement, employee_cost, other_cost, emi_cost, total_expenses, 
                        diesel_litres, km_run, mileage, display_order, remarks, created_at
@@ -6303,7 +6305,7 @@ def get_transport_vehicles(period_id: Optional[str] = None, branch: Optional[str
             veh_tbl = get_fleet_table("transport_vehicles", b_filter) or "transport_vehicle_entries"
             rows = db.execute_query(
                 f"""
-                SELECT id, period_id, branch, vehicle_no, make, model, 
+                SELECT id, period_id, branch, vehicle_no, make, model, COALESCE(route, '') AS route,
                        fuel_expenses, fc_cost, statutory_cost, repair_maintenance, 
                        parking_fastag, cctv_replacement, employee_cost, other_cost, emi_cost, total_expenses, 
                        diesel_litres, km_run, mileage, display_order, remarks, created_at
@@ -6459,11 +6461,11 @@ def save_transport_vehicles(req: Dict[str, Any]):
 
                 ins_sql = """
                 INSERT INTO transport_vehicle_entries (
-                    period_id, branch, vehicle_no, make, model, 
+                    period_id, branch, vehicle_no, make, model, route,
                     fuel_expenses, fc_cost, statutory_cost, repair_maintenance, 
                     parking_fastag, cctv_replacement, employee_cost, other_cost, emi_cost, total_expenses, 
                     diesel_litres, km_run, mileage, display_order, remarks
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING id;
                 """
 
@@ -6475,9 +6477,10 @@ def save_transport_vehicles(req: Dict[str, Any]):
                         v_no = f"BUS-{order + 1:02d}"
                     make = str(v.get("make") or "").strip()
                     model = str(v.get("model") or "").strip()
+                    route = str(v.get("route") or "").strip()
                     remarks = str(v.get("remarks") or "").strip()
                     if _norm_vehicle_key(v_no) not in prev_veh_keys:
-                        added_vehicles.append((v_no, make, model, remarks))
+                        added_vehicles.append((v_no, make, model, route, remarks))
 
                     fuel = float(_clean_num(v.get("fuel_expenses", 0)))
                     fc = float(_clean_num(v.get("fc_cost", 0)))
@@ -6507,7 +6510,7 @@ def save_transport_vehicles(req: Dict[str, Any]):
                     tot_km += km
 
                     cur.execute(ins_sql, (
-                        period_id, branch, v_no, make, model,
+                        period_id, branch, v_no, make, model, route,
                         fuel, fc, stat, rep, park, cctv, emp, oth, emi, row_tot,
                         diesel, km, row_mila, order, remarks
                     ))
@@ -6561,14 +6564,14 @@ def save_transport_vehicles(req: Dict[str, Any]):
                         later_keys = {_norm_vehicle_key(r[0]) for r in later_rows if r and r[0]}
                         next_order = max((int(r[1] or 0) for r in later_rows), default=-1) + 1
                         inserted_any = False
-                        for v_no, make, model, remarks in added_vehicles:
+                        for v_no, make, model, route, remarks in added_vehicles:
                             if _norm_vehicle_key(v_no) in later_keys:
                                 continue
                             cur.execute(
                                 ins_sql,
                                 (
-                                    later_pid, branch, v_no, make, model,
-                                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                                    later_pid, branch, v_no, make, model, route,
+                                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
                                     0.0, 0.0, 0.0, next_order, remarks,
                                 ),
                             )

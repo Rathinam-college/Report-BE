@@ -13100,3 +13100,291 @@ def save_cctv_checklist_devices(req: CctvChecklistDevicesSaveRequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
+# =============================================================================
+# FOOD OBSERVATIONS & RCA REPORT (QHSE TREND TRACKERS)
+# =============================================================================
+DEFAULT_FOOD_OBSERVATIONS = [
+    (1, "Mar'26", 29, 29, ""),
+    (2, "Apr'26", 97, 96, "Animal entering food court - Kings, Westend"),
+    (3, "May'26", 100, 100, ""),
+    (4, "Jun'26", 62, 62, ""),
+    (5, "Jul'26", 46, 46, ""),
+    (6, "Aug'26", 31, 31, ""),
+    (7, "Sep'26", 37, 37, ""),
+    (8, "Oct'26", 37, 37, ""),
+    (9, "Nov'26", 24, 24, ""),
+]
+
+DEFAULT_FOOD_RCA_REPORTS = [
+    (1, "Jul'26", 1, "Chicken Curry"),
+    (2, "Aug'26", 0, ""),
+    (3, "Sep'26", 2, "25.09.2026 divas; Potato black part (26.09.2026)"),
+    (4, "Oct'26", 3, "Tomato Rice (10.10.2026); Foreign Object - centipede (26.10.2026); 31.10.2026"),
+    (5, "Nov'26", 0, ""),
+    (6, "Dec'26", 0, ""),
+]
+
+
+def _ensure_food_observations_table(cur):
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS food_observations (
+            id SERIAL PRIMARY KEY,
+            month_order INT NOT NULL DEFAULT 0,
+            period_label VARCHAR(40) NOT NULL UNIQUE,
+            total_complaints INT NOT NULL DEFAULT 0,
+            finished INT NOT NULL DEFAULT 0,
+            notes TEXT DEFAULT '',
+            updated_by VARCHAR(100) DEFAULT '',
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+    )
+    cur.execute("SELECT COUNT(*) FROM food_observations;")
+    if cur.fetchone()[0] == 0:
+        for order_i, label, total_c, fin_c, note in DEFAULT_FOOD_OBSERVATIONS:
+            cur.execute(
+                """
+                INSERT INTO food_observations (month_order, period_label, total_complaints, finished, notes, updated_by)
+                VALUES (%s, %s, %s, %s, %s, 'excel_seed')
+                ON CONFLICT (period_label) DO NOTHING;
+                """,
+                (order_i, label, total_c, fin_c, note),
+            )
+
+
+def _ensure_food_rca_table(cur):
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS food_rca_reports (
+            id SERIAL PRIMARY KEY,
+            month_order INT NOT NULL DEFAULT 0,
+            period_label VARCHAR(40) NOT NULL UNIQUE,
+            food_complaints INT NOT NULL DEFAULT 0,
+            notes TEXT DEFAULT '',
+            updated_by VARCHAR(100) DEFAULT '',
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+    )
+    cur.execute("SELECT COUNT(*) FROM food_rca_reports;")
+    if cur.fetchone()[0] == 0:
+        for order_i, label, count_c, note in DEFAULT_FOOD_RCA_REPORTS:
+            cur.execute(
+                """
+                INSERT INTO food_rca_reports (month_order, period_label, food_complaints, notes, updated_by)
+                VALUES (%s, %s, %s, %s, 'excel_seed')
+                ON CONFLICT (period_label) DO NOTHING;
+                """,
+                (order_i, label, count_c, note),
+            )
+
+
+def _fetch_food_observations(cur):
+    _ensure_food_observations_table(cur)
+    cur.execute(
+        """
+        SELECT id, month_order, period_label, total_complaints, finished, notes, updated_by, updated_at
+        FROM food_observations
+        ORDER BY month_order ASC, id ASC;
+        """
+    )
+    rows = []
+    tot_all = 0
+    fin_all = 0
+    for r in cur.fetchall():
+        tc = int(r[3] or 0)
+        fc = int(r[4] or 0)
+        tot_all += tc
+        fin_all += fc
+        rows.append({
+            "id": r[0],
+            "month_order": int(r[1] or 0),
+            "period_label": r[2],
+            "total_complaints": tc,
+            "finished": fc,
+            "open": max(0, tc - fc),
+            "closure_rate": round((fc / tc) * 100, 1) if tc > 0 else 100.0,
+            "notes": r[5] or "",
+            "updated_by": r[6] or "",
+            "updated_at": r[7].isoformat() if r[7] else None,
+        })
+    return {
+        "status": "success",
+        "rows": rows,
+        "totals": {
+            "total_complaints": tot_all,
+            "finished": fin_all,
+            "open": max(0, tot_all - fin_all),
+            "closure_rate": round((fin_all / tot_all) * 100, 1) if tot_all > 0 else 100.0,
+        },
+    }
+
+
+def _fetch_food_rca(cur):
+    _ensure_food_rca_table(cur)
+    cur.execute(
+        """
+        SELECT id, month_order, period_label, food_complaints, notes, updated_by, updated_at
+        FROM food_rca_reports
+        ORDER BY month_order ASC, id ASC;
+        """
+    )
+    rows = []
+    tot_all = 0
+    peak_month = ""
+    peak_count = 0
+    for r in cur.fetchall():
+        fc = int(r[3] or 0)
+        tot_all += fc
+        if fc >= peak_count and fc > 0:
+            peak_count = fc
+            peak_month = r[2]
+        rows.append({
+            "id": r[0],
+            "month_order": int(r[1] or 0),
+            "period_label": r[2],
+            "food_complaints": fc,
+            "notes": r[4] or "",
+            "updated_by": r[5] or "",
+            "updated_at": r[6].isoformat() if r[6] else None,
+        })
+    return {
+        "status": "success",
+        "rows": rows,
+        "totals": {
+            "total_complaints": tot_all,
+            "peak_month": peak_month,
+            "peak_count": peak_count,
+            "months_count": len(rows),
+        },
+    }
+
+
+class FoodObservationRow(BaseModel):
+    period_label: str
+    total_complaints: int = 0
+    finished: int = 0
+    notes: Optional[str] = ""
+
+
+class FoodObservationSaveRequest(BaseModel):
+    rows: List[FoodObservationRow]
+    updated_by: Optional[str] = ""
+
+
+class FoodRcaRow(BaseModel):
+    period_label: str
+    food_complaints: int = 0
+    notes: Optional[str] = ""
+
+
+class FoodRcaSaveRequest(BaseModel):
+    rows: List[FoodRcaRow]
+    updated_by: Optional[str] = ""
+
+
+@app.get("/api/food/observations")
+def get_food_observations():
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                payload = _fetch_food_observations(cur)
+                conn.commit()
+                return payload
+        finally:
+            db.release_db_connection(conn)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/food/observations/save")
+def save_food_observations(req: FoodObservationSaveRequest):
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_food_observations_table(cur)
+                upd_by = (req.updated_by or "").strip()
+                cur.execute("DELETE FROM food_observations;")
+                seen = set()
+                order_i = 1
+                for r in req.rows:
+                    label = (r.period_label or "").strip()
+                    if not label or label.lower() in seen:
+                        continue
+                    seen.add(label.lower())
+                    tc = max(0, int(r.total_complaints or 0))
+                    fc = max(0, int(r.finished or 0))
+                    cur.execute(
+                        """
+                        INSERT INTO food_observations (month_order, period_label, total_complaints, finished, notes, updated_by, updated_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP);
+                        """,
+                        (order_i, label, tc, fc, (r.notes or "").strip(), upd_by),
+                    )
+                    order_i += 1
+                conn.commit()
+                payload = _fetch_food_observations(cur)
+                return {**payload, "message": f"Saved {len(payload['rows'])} Observation month(s) successfully."}
+        finally:
+            db.release_db_connection(conn)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/food/rca-reports")
+def get_food_rca_reports():
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                payload = _fetch_food_rca(cur)
+                conn.commit()
+                return payload
+        finally:
+            db.release_db_connection(conn)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/food/rca-reports/save")
+def save_food_rca_reports(req: FoodRcaSaveRequest):
+    try:
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                _ensure_food_rca_table(cur)
+                upd_by = (req.updated_by or "").strip()
+                cur.execute("DELETE FROM food_rca_reports;")
+                seen = set()
+                order_i = 1
+                for r in req.rows:
+                    label = (r.period_label or "").strip()
+                    if not label or label.lower() in seen:
+                        continue
+                    seen.add(label.lower())
+                    fc = max(0, int(r.food_complaints or 0))
+                    cur.execute(
+                        """
+                        INSERT INTO food_rca_reports (month_order, period_label, food_complaints, notes, updated_by, updated_at)
+                        VALUES (%s, %s, %s, %s, %s, CURRENT_TIMESTAMP);
+                        """,
+                        (order_i, label, fc, (r.notes or "").strip(), upd_by),
+                    )
+                    order_i += 1
+                conn.commit()
+                payload = _fetch_food_rca(cur)
+                return {**payload, "message": f"Saved {len(payload['rows'])} RCA Report month(s) successfully."}
+        finally:
+            db.release_db_connection(conn)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+

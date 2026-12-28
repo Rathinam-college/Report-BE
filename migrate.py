@@ -1257,6 +1257,24 @@ MIGRATION_STEPS = [
         ALTER TABLE transport_vehicles_kpm ADD COLUMN IF NOT EXISTS route VARCHAR(255) NOT NULL DEFAULT '';
         ALTER TABLE transport_vehicles_common ADD COLUMN IF NOT EXISTS route VARCHAR(255) NOT NULL DEFAULT '';
         """
+    ),
+    (
+        "Revocable Auth Sessions Table (SHA-256 Token Hashes)",
+        """
+        CREATE TABLE IF NOT EXISTS auth_sessions (
+            id SERIAL PRIMARY KEY,
+            user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            token_hash VARCHAR(64) UNIQUE NOT NULL,
+            ip_address VARCHAR(64) NOT NULL DEFAULT '',
+            user_agent VARCHAR(255) NOT NULL DEFAULT '',
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            last_seen_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            expires_at TIMESTAMP NOT NULL,
+            revoked_at TIMESTAMP DEFAULT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_auth_sessions_user_id ON auth_sessions(user_id);
+        CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires_at ON auth_sessions(expires_at);
+        """
     )
 ]
 

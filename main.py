@@ -1,6 +1,5 @@
 from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, Form, Response, Request
-from fastapi.responses import FileResponse
-from starlette.staticfiles import StaticFiles
+from fastapi.responses import FileResponse, JSONResponse
 import os
 import csv
 import uuid
@@ -20,34 +19,63 @@ import system_manager
 import formula_engine as fe
 import migrate
 import presentation_service
+import security
 
+_docs_enabled = security.is_api_docs_enabled()
 app = FastAPI(
     title="Rathinam Report & Analytics API",
     description="Backend API for Food, Hostel & Transport Operations Management System",
-    version="1.4.0"
+    version="1.4.0",
+    docs_url="/docs" if _docs_enabled else None,
+    redoc_url="/redoc" if _docs_enabled else None,
+    openapi_url="/openapi.json" if _docs_enabled else None,
 )
 app.include_router(presentation_service.router)
 
-# Enable CORS for Vite frontend
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# Subpath rewrite middleware: seamlessly supports deployment under rguedu.in/Report/api
 # Primary media storage directory (all new uploads saved under backend/media/<dept>/...)
 media_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "media")
 os.makedirs(media_dir, exist_ok=True)
-app.mount("/media", StaticFiles(directory=media_dir), name="media")
 
-# Legacy uploads mount retained read-only for backward compatibility with older DB records
+# Legacy uploads directory retained read-only for backward compatibility with older DB records
 uploads_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads")
 os.makedirs(uploads_dir, exist_ok=True)
-app.mount("/uploads", StaticFiles(directory=uploads_dir), name="uploads")
 FOOD_DASHBOARD_IMAGE_TOPIC = "Food Dashboard Images"
+
+
+def _serve_protected_file(root_dir: str, relative_path: str):
+    if not relative_path or "\x00" in relative_path:
+        raise HTTPException(status_code=400, detail="Invalid file path")
+    parts = [p for p in relative_path.replace("\\", "/").split("/") if p]
+    if not parts or any(p in (".", "..") or p.startswith(".") for p in parts):
+        raise HTTPException(status_code=400, detail="Invalid file path")
+    real_root = os.path.realpath(root_dir)
+    local_path = os.path.realpath(os.path.join(real_root, *parts))
+    try:
+        if os.path.commonpath((real_root, local_path)) != real_root:
+            raise HTTPException(status_code=400, detail="Invalid file path")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid file path")
+    if not os.path.isfile(local_path):
+        raise HTTPException(status_code=404, detail="File not found")
+    mime_type = mimetypes.guess_type(local_path)[0] or "application/octet-stream"
+    disp = "inline" if security.is_safe_inline_extension(local_path) else "attachment"
+    return FileResponse(
+        path=local_path,
+        media_type=mime_type,
+        filename=os.path.basename(local_path) if disp == "attachment" else None,
+        content_disposition_type=disp,
+        headers={"X-Content-Type-Options": "nosniff"},
+    )
+
+
+@app.get("/media/{file_path:path}")
+def serve_media_file(file_path: str):
+    return _serve_protected_file(media_dir, file_path)
+
+
+@app.get("/uploads/{file_path:path}")
+def serve_legacy_upload_file(file_path: str):
+    return _serve_protected_file(uploads_dir, file_path)
 
 
 def _safe_media_slug(value: Optional[str], fallback: str = "item", max_len: int = 40) -> str:
@@ -92,20 +120,64 @@ async def rewrite_report_subpath(request: Request, call_next):
         request.scope["path"] = path.replace("/Report/uploads", "/uploads", 1)
     elif path.startswith("/report/uploads"):
         request.scope["path"] = path.replace("/report/uploads", "/uploads", 1)
+
+    norm_path = request.scope.get("path", "")
+    request.state.auth_user = None
+
+    # Enforce authentication & admin RBAC for all protected API, media, and upload routes
+    if security.requires_auth(norm_path) and not security.is_public_path(norm_path, request.method):
+        try:
+            auth_user = security.resolve_session_user(request)
+        except Exception:
+            auth_user = None
+        if not auth_user:
+            unauth_res = JSONResponse(
+                status_code=401,
+                content={"detail": "Authentication required. Please sign in."},
+            )
+            security.apply_security_headers(request, unauth_res, norm_path)
+            return unauth_res
+        request.state.auth_user = auth_user
+        if security.requires_admin(norm_path, request.method) and str(auth_user.get("role", "")).lower() != "admin":
+            forb_res = JSONResponse(
+                status_code=403,
+                content={"detail": "Administrator permission required."},
+            )
+            security.apply_security_headers(request, forb_res, norm_path)
+            return forb_res
+    elif norm_path.startswith("/api/presentations/shared/"):
+        # Attach authenticated user if present so private presentation shares still resolve
+        try:
+            request.state.auth_user = security.resolve_session_user(request)
+        except Exception:
+            request.state.auth_user = None
+
     response = await call_next(request)
+    security.apply_security_headers(request, response, norm_path)
+
     try:
-        norm_path = request.scope.get("path", "")
         if (
             request.method in ("POST", "PUT", "PATCH", "DELETE")
             and response.status_code < 400
             and norm_path.startswith("/api/")
             and not norm_path.startswith("/api/logs")
-            and not norm_path.startswith("/api/auth/login")
+            and not norm_path.startswith("/api/auth/")
         ):
             _log_http_mutation(request, norm_path)
     except Exception:
         pass
     return response
+
+
+# Register CORS AFTER @app.middleware("http") so CORSMiddleware is outermost
+# and attaches CORS headers even to 401/403 security responses.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=security.get_allowed_origins(),
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "Accept"],
+)
 
 def ensure_schema_compatibility():
     """
@@ -621,23 +693,42 @@ class ClearDataRequest(BaseModel):
 # AUTHENTICATION ENDPOINTS
 # -------------------------------------------------------------
 @app.post("/api/auth/login")
-def login(req: LoginRequest):
+def login(req: LoginRequest, request: Request, response: Response):
+    ip = security.get_client_ip(request)
+    uname_in = (req.username or "").strip()
+    security.check_login_rate_limit(ip, uname_in)
     try:
         user = db.execute_query(
             "SELECT * FROM users WHERE username = %s OR email = %s",
-            (req.username.strip(), req.username.strip()),
+            (uname_in, uname_in),
             fetch_all=False
         )
-        if not user:
+        if not user or not bcrypt.checkpw(req.password.encode('utf-8'), user["password_hash"].encode('utf-8')):
+            security.record_login_failure(ip, uname_in)
+            try:
+                _record_activity_log(
+                    user_id=user["id"] if user else None,
+                    username=uname_in,
+                    full_name=uname_in or "Unknown",
+                    role="",
+                    action="LOGIN_FAILED",
+                    page="System Login",
+                    module="auth",
+                    method="POST",
+                    endpoint="/api/auth/login",
+                    details=f"Failed login attempt for '{uname_in}' from IP {ip}"
+                )
+            except Exception:
+                pass
             raise HTTPException(status_code=401, detail="Invalid username or password")
-        
+
         if not user["is_active"]:
             raise HTTPException(status_code=403, detail="User account is deactivated")
-        
-        valid = bcrypt.checkpw(req.password.encode('utf-8'), user["password_hash"].encode('utf-8'))
-        if not valid:
-            raise HTTPException(status_code=401, detail="Invalid username or password")
-        
+
+        security.clear_login_failures(ip, uname_in)
+        raw_token, expires_at = security.create_session(user["id"], request)
+        security.set_session_cookie(response, request, raw_token)
+
         db.execute_commit("UPDATE users SET last_login = CURRENT_TIMESTAMP WHERE id = %s", (user["id"],))
         _record_activity_log(
             user_id=user["id"],
@@ -649,12 +740,12 @@ def login(req: LoginRequest):
             module="auth",
             method="POST",
             endpoint="/api/auth/login",
-            details=f"Signed in as {user['full_name'] or user['username']} ({user['role']})"
+            details=f"Signed in as {user['full_name'] or user['username']} ({user['role']}) from IP {ip}"
         )
 
         return {
             "status": "success",
-            "token": f"rathinam-token-{user['id']}-{user['username']}",
+            "expires_at": expires_at.isoformat() + "Z",
             "user": {
                 "id": user["id"],
                 "username": user["username"],
@@ -668,6 +759,57 @@ def login(req: LoginRequest):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/auth/me")
+def get_current_auth_session(request: Request):
+    u = getattr(request.state, "auth_user", None)
+    if not u:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    return {
+        "status": "authenticated",
+        "user": {
+            "id": u["id"],
+            "username": u["username"],
+            "email": u["email"],
+            "full_name": u["full_name"],
+            "role": u["role"],
+            "department": u["department"],
+        },
+    }
+
+
+@app.post("/api/auth/logout")
+def logout(request: Request, response: Response):
+    raw_token = security.extract_token(request)
+    security.revoke_session_token(raw_token)
+    security.clear_session_cookie(response, request)
+    return {"status": "success", "message": "Signed out"}
+
+
+@app.post("/api/auth/logout-all")
+def logout_all_devices(request: Request, response: Response):
+    u = getattr(request.state, "auth_user", None)
+    if not u:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    revoked = security.revoke_all_user_sessions(u["id"])
+    security.clear_session_cookie(response, request)
+    try:
+        _record_activity_log(
+            user_id=u["id"],
+            username=u["username"],
+            full_name=u["full_name"],
+            role=u["role"],
+            action="LOGOUT_ALL",
+            page="Security",
+            module="auth",
+            method="POST",
+            endpoint="/api/auth/logout-all",
+            details=f"Revoked {revoked} active session(s) across all devices"
+        )
+    except Exception:
+        pass
+    return {"status": "success", "revoked_sessions": revoked, "message": f"Signed out from {revoked} active session(s)."}
 
 
 @app.get("/api/health")
@@ -7458,6 +7600,7 @@ def create_new_user(req: UserCreate):
         if existing:
             raise HTTPException(status_code=400, detail="Username or email already exists")
 
+        security.validate_password_strength(req.password)
         pw_hash = bcrypt.hashpw(req.password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
         insert_sql = """
         INSERT INTO users (username, email, password_hash, full_name, role, department, is_active, created_at)
@@ -7500,10 +7643,14 @@ def update_user(user_id: int, req: UserUpdate):
         if req.is_active is not None:
             updates.append("is_active = %s")
             params.append(req.is_active)
+        pw_changed = False
+        deactivated = (req.is_active is False)
         if req.password is not None and req.password.strip():
+            security.validate_password_strength(req.password.strip())
             pw_hash = bcrypt.hashpw(req.password.strip().encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
             updates.append("password_hash = %s")
             params.append(pw_hash)
+            pw_changed = True
 
         if not updates:
             return {"status": "success", "message": "No changes requested"}
@@ -7511,6 +7658,8 @@ def update_user(user_id: int, req: UserUpdate):
         params.append(user_id)
         sql = f"UPDATE users SET {', '.join(updates)} WHERE id = %s;"
         db.execute_commit(sql, tuple(params))
+        if pw_changed or deactivated:
+            security.revoke_all_user_sessions(user_id)
         return {"status": "success", "message": f"User {user_id} updated successfully"}
     except HTTPException:
         raise
@@ -7753,12 +7902,18 @@ def _infer_log_meta(method: str, path: str):
     return action, page, module, details
 
 
+@app.post("/api/users/{user_id}/revoke-sessions")
+def admin_revoke_user_sessions(user_id: int):
+    revoked = security.revoke_all_user_sessions(user_id)
+    return {"status": "success", "revoked_sessions": revoked, "message": f"Revoked {revoked} session(s) for user {user_id}."}
+
+
 def _log_http_mutation(request: Request, norm_path: str):
-    h = request.headers
-    uid = h.get("x-user-id")
-    uname = h.get("x-username") or ""
-    fname = h.get("x-user-name") or uname or "System User"
-    role = h.get("x-user-role") or ""
+    auth_u = getattr(request.state, "auth_user", None) or {}
+    uid = auth_u.get("id")
+    uname = auth_u.get("username") or ""
+    fname = auth_u.get("full_name") or uname or "System User"
+    role = auth_u.get("role") or ""
     action, page, module, details = _infer_log_meta(request.method, norm_path)
     _record_activity_log(
         user_id=uid,
@@ -7770,17 +7925,17 @@ def _log_http_mutation(request: Request, norm_path: str):
         module=module,
         method=request.method,
         endpoint=norm_path,
-        details=details,
+        details=f"{details} [IP {security.get_client_ip(request)}]",
     )
 
 
 @app.post("/api/logs/view")
 def record_page_view_log(req: Dict[str, Any], request: Request):
-    h = request.headers
-    uid = req.get("user_id") or h.get("x-user-id")
-    uname = req.get("username") or h.get("x-username") or ""
-    fname = req.get("full_name") or h.get("x-user-name") or uname or "User"
-    role = req.get("role") or h.get("x-user-role") or ""
+    auth_u = getattr(request.state, "auth_user", None) or {}
+    uid = auth_u.get("id")
+    uname = auth_u.get("username") or ""
+    fname = auth_u.get("full_name") or uname or "User"
+    role = auth_u.get("role") or ""
     page = str(req.get("page") or "Portal").strip()
     module = str(req.get("module") or "").strip()
     details = str(req.get("details") or f"Viewed {page}").strip()
@@ -7876,7 +8031,8 @@ def get_system_activity_logs(
 
 
 @app.get("/api/system/backup")
-def download_database_backup():
+def download_database_backup(request: Request):
+    security.check_sensitive_rate_limit(security.get_client_ip(request), "db_backup", max_hits=6, window_s=60)
     try:
         sql_dump = system_manager.generate_sql_dump()
         date_str = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -7884,18 +8040,20 @@ def download_database_backup():
         return Response(
             content=sql_dump,
             media_type="application/sql",
-            headers={"Content-Disposition": f"attachment; filename={filename}"}
+            headers={
+                "Content-Disposition": f"attachment; filename={filename}",
+                "X-Content-Type-Options": "nosniff",
+            }
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to generate database dump: {str(e)}")
 
 @app.post("/api/system/restore")
-async def restore_database_backup(file: UploadFile = File(...)):
+async def restore_database_backup(request: Request, file: UploadFile = File(...)):
+    security.check_sensitive_rate_limit(security.get_client_ip(request), "db_restore", max_hits=3, window_s=300)
     try:
-        if not file.filename.endswith(".sql"):
-            raise HTTPException(status_code=400, detail="Only .sql files are accepted for database restore")
-
         content_bytes = await file.read()
+        security.validate_upload_file(file.filename or "", len(content_bytes), sql_restore=True)
         sql_text = content_bytes.decode("utf-8", errors="replace")
 
         res = system_manager.restore_sql_dump(sql_text)
@@ -8113,6 +8271,7 @@ async def upload_monthly_attachments(
 
                     content = await file.read()
                     file_size = len(content)
+                    security.validate_upload_file(orig_name, file_size)
                     with open(file_dest_path, "wb") as f_out:
                         f_out.write(content)
 
@@ -8997,6 +9156,7 @@ async def upload_master_sheets(
 
                     content = await file.read()
                     file_size = len(content)
+                    security.validate_upload_file(orig_name, file_size)
                     with open(dest_path, "wb") as fh:
                         fh.write(content)
 

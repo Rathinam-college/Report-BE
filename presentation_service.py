@@ -51,7 +51,7 @@ def _find_pres_media_path(filename: str) -> Optional[str]:
         return legacy
     return None
 
-ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"}
+ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 ALLOWED_VIDEO_EXTS = {".mp4", ".webm", ".mov", ".m4v"}
 ALLOWED_MEDIA_EXTS = ALLOWED_IMAGE_EXTS | ALLOWED_VIDEO_EXTS
 MAX_MEDIA_BYTES = 50 * 1024 * 1024  # 50 MB
@@ -195,12 +195,13 @@ class ShareSettingsRequest(BaseModel):
 # =============================================================================
 
 def _resolve_actor(request: Request, cur) -> Optional[Dict[str, Any]]:
-    raw_uid = request.headers.get("X-User-Id") or request.headers.get("x-user-id")
-    if not raw_uid:
+    # Trust only the server-verified session user attached by security middleware.
+    auth_user = getattr(request.state, "auth_user", None)
+    if not auth_user or not auth_user.get("id"):
         return None
     try:
-        uid = int(str(raw_uid).strip())
-    except ValueError:
+        uid = int(auth_user["id"])
+    except (TypeError, ValueError):
         return None
     cur.execute(
         "SELECT id, username, full_name, role, is_active FROM users WHERE id = %s;",
@@ -562,8 +563,16 @@ def get_presentation_media(filename: str):
     target = _find_pres_media_path(filename)
     if not target:
         raise HTTPException(status_code=404, detail="Media file not found")
+    ext = os.path.splitext(target)[1].lower()
     mime = mimetypes.guess_type(target)[0] or "application/octet-stream"
-    return FileResponse(path=target, media_type=mime, content_disposition_type="inline")
+    disp = "attachment" if ext in (".svg", ".html", ".htm", ".js", ".xml") else "inline"
+    return FileResponse(
+        path=target,
+        media_type=mime,
+        filename=os.path.basename(target) if disp == "attachment" else None,
+        content_disposition_type=disp,
+        headers={"X-Content-Type-Options": "nosniff"},
+    )
 
 
 @router.get("/{presentation_id}")

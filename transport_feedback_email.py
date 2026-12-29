@@ -23,6 +23,7 @@ import re
 import smtplib
 import ssl
 import threading
+import time
 from datetime import datetime
 from email.message import EmailMessage
 from email.utils import formataddr
@@ -412,21 +413,38 @@ def _send_via_smtp(
     msg.add_alternative(html_body, subtype="html")
 
     ssl_ctx = ssl.create_default_context()
-    if enc == "ssl":
-        with smtplib.SMTP_SSL(host, port, timeout=15, context=ssl_ctx) as server:
-            server.ehlo()
-            if username and password:
-                server.login(username, password)
-            server.send_message(msg, to_addrs=recipients)
-    else:
-        with smtplib.SMTP(host, port, timeout=15) as server:
-            server.ehlo()
-            if enc == "tls":
-                server.starttls(context=ssl_ctx)
-                server.ehlo()
-            if username and password:
-                server.login(username, password)
-            server.send_message(msg, to_addrs=recipients)
+    attempts: List[Tuple[int, str]] = [(port, enc)]
+    # Retry same settings once on transient drops, and fall back to Gmail SSL (465) if 587 TLS drops.
+    attempts.append((port, enc))
+    if host.lower() == "smtp.gmail.com" and port == 587 and enc == "tls":
+        attempts.append((465, "ssl"))
+
+    last_err: Optional[Exception] = None
+    for idx, (try_port, try_enc) in enumerate(attempts):
+        if idx > 0:
+            time.sleep(1.2)
+        try:
+            if try_enc == "ssl":
+                with smtplib.SMTP_SSL(host, try_port, timeout=25, context=ssl_ctx) as server:
+                    server.ehlo()
+                    if username and password:
+                        server.login(username, password)
+                    server.send_message(msg, to_addrs=recipients)
+            else:
+                with smtplib.SMTP(host, try_port, timeout=25) as server:
+                    server.ehlo()
+                    if try_enc == "tls":
+                        server.starttls(context=ssl_ctx)
+                        server.ehlo()
+                    if username and password:
+                        server.login(username, password)
+                    server.send_message(msg, to_addrs=recipients)
+            return
+        except (smtplib.SMTPServerDisconnected, ConnectionResetError, TimeoutError, OSError) as ex:
+            last_err = ex
+            continue
+    if last_err is not None:
+        raise last_err
 
 
 def _update_response_email_status(response_id: int, status: str, err: str = "") -> None:

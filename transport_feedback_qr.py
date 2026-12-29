@@ -43,9 +43,10 @@ GREEN_TXT = (15, 107, 58)  # #0F6B3A
 
 _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 _LOGO_CANDIDATES = [
+    os.path.join(_BACKEND_DIR, "static", "rathinam_logo.png"),
+    os.path.join(_BACKEND_DIR, "rathinam_logo.png"),
     os.path.join(_BACKEND_DIR, "..", "frontend", "public", "rathinam_logo.png"),
     os.path.join(_BACKEND_DIR, "..", "frontend", "dist", "rathinam_logo.png"),
-    os.path.join(_BACKEND_DIR, "static", "rathinam_logo.png"),
 ]
 
 _FONT_BOLD_CANDIDATES = [
@@ -210,8 +211,8 @@ def render_bus_sticker_png(
     vehicle_no: str = "",
     route_name: str = "",
 ) -> bytes:
-    """Renders a 300-DPI print-ready 1200x1680 px (approx 4x5.6 in / A5 ratio) bus sticker."""
-    W, H = 1200, 1680
+    """Renders a 300-DPI print-ready 1200x1540 px (approx 4x5.1 in) bus sticker."""
+    W, H = 1200, 1540
     img = Image.new("RGBA", (W, H), WHITE)
     draw = ImageDraw.Draw(img)
 
@@ -250,12 +251,14 @@ def render_bus_sticker_png(
     _draw_centered_text(draw, card_y0 + 226, "TRANSPORT FEEDBACK", f_title, WHITE, W)
     _draw_centered_text(draw, card_y0 + 292, "Campus Bus Operations  •  Student Voice", f_sub_hdr, (219, 234, 254), W)
 
+    is_bus_specific = bool((vehicle_no or "").strip())
+
     # Call-to-action pill + headline
     f_pill = _load_font(25, bold=True)
     f_scan = _load_font(44, bold=True)
     f_prompt = _load_font(26, bold=False)
 
-    pill_y = card_y0 + hdr_h + 44
+    pill_y = card_y0 + hdr_h + (44 if is_bus_specific else 58)
     pill_w, pill_h = 460, 52
     px0 = (W - pill_w) // 2
     draw.rounded_rectangle([px0, pill_y, px0 + pill_w, pill_y + pill_h], radius=26, fill=AMBER_LIGHT, outline=AMBER, width=3)
@@ -265,11 +268,18 @@ def render_bus_sticker_png(
     _draw_centered_text(draw, pill_y + 130, "On-time  •  Safe Driving  •  Staff Behaviour  •  Seating", f_prompt, SLATE, W)
 
     # QR Frame with stylish corner scan brackets
-    qr_size = 576
-    qr_pad = 30
-    frame_size = qr_size + qr_pad * 2
-    fx0 = (W - frame_size) // 2
-    fy0 = pill_y + 190
+    if is_bus_specific:
+        qr_size = 560
+        qr_pad = 28
+        frame_size = qr_size + qr_pad * 2
+        fx0 = (W - frame_size) // 2
+        fy0 = pill_y + 190
+    else:
+        qr_size = 690
+        qr_pad = 32
+        frame_size = qr_size + qr_pad * 2
+        fx0 = (W - frame_size) // 2
+        fy0 = pill_y + 216
     fx1 = fx0 + frame_size
     fy1 = fy0 + frame_size
 
@@ -279,27 +289,21 @@ def render_bus_sticker_png(
     bl = 58
     bw = 10
     o = 10
-    # Top-left
     draw.line([(fx0 - o, fy0 - o + bl), (fx0 - o, fy0 - o), (fx0 - o + bl, fy0 - o)], fill=AMBER, width=bw)
-    # Top-right
     draw.line([(fx1 + o - bl, fy0 - o), (fx1 + o, fy0 - o), (fx1 + o, fy0 - o + bl)], fill=AMBER, width=bw)
-    # Bottom-left
     draw.line([(fx0 - o, fy1 + o - bl), (fx0 - o, fy1 + o), (fx0 - o + bl, fy1 + o)], fill=AMBER, width=bw)
-    # Bottom-right
     draw.line([(fx1 + o - bl, fy1 + o), (fx1 + o, fy1 + o), (fx1 + o, fy1 + o - bl)], fill=AMBER, width=bw)
 
     qr_img = _make_qr_image(url, qr_size)
     img.alpha_composite(qr_img, (fx0 + qr_pad, fy0 + qr_pad))
 
-    # Bus / Universal Badge Box below QR
-    info_y0 = fy1 + 42
-    info_h = 216
-    ix0, ix1 = card_x0 + 68, card_x1 - 68
-    is_bus_specific = bool((vehicle_no or "").strip())
-
-    draw.rounded_rectangle([ix0, info_y0, ix1, info_y0 + info_h], radius=26, fill=BLUE_SOFT, outline=(191, 219, 254), width=3)
-
+    # Show Bus/Fleet/Route badge ONLY for per-bus stickers (removed universal box & footer bar)
     if is_bus_specific:
+        info_y0 = fy1 + 38
+        info_h = 198
+        ix0, ix1 = card_x0 + 68, card_x1 - 68
+        draw.rounded_rectangle([ix0, info_y0, ix1, info_y0 + info_h], radius=26, fill=BLUE_SOFT, outline=(191, 219, 254), width=3)
+
         f_lbl = _load_font(22, bold=True)
         f_bus = _load_font(54, bold=True)
         f_route = _load_font(27, bold=True)
@@ -307,44 +311,19 @@ def render_bus_sticker_png(
 
         badge_text = (fleet_label or "Campus Bus").upper()
         _draw_centered_text(draw, info_y0 + 18, badge_text, f_lbl, (47, 75, 184), W)
-        _draw_centered_text(draw, info_y0 + 50, vehicle_no.strip().upper(), f_bus, NAVY, W)
+        _draw_centered_text(draw, info_y0 + 48, vehicle_no.strip().upper(), f_bus, NAVY, W)
 
         if (route_name or "").strip():
             lines = _wrap_text(draw, f"Route: {route_name.strip()}", f_route, (ix1 - ix0) - 48, max_lines=2)
-            ly = info_y0 + 124
+            ly = info_y0 + 120
             for ln in lines:
                 _draw_centered_text(draw, ly, ln, f_route, SLATE, W)
                 ly += 34
         else:
-            _draw_centered_text(draw, info_y0 + 132, "Auto-selects this bus when scanned", f_tag, GREEN_TXT, W)
-    else:
-        f_lbl = _load_font(23, bold=True)
-        f_all = _load_font(46, bold=True)
-        f_sub = _load_font(26, bold=False)
-        _draw_centered_text(draw, info_y0 + 28, "UNIVERSAL STICKER", f_lbl, (47, 75, 184), W)
-        _draw_centered_text(draw, info_y0 + 68, "FOR ALL CAMPUS BUSES", f_all, NAVY, W)
-        _draw_centered_text(draw, info_y0 + 134, "University Fleet  •  RPS Branch  •  KPM Branch", f_sub, SLATE, W)
+            _draw_centered_text(draw, info_y0 + 128, "Auto-selects this bus when scanned", f_tag, GREEN_TXT, W)
 
-    # Bottom Footer Bar (clipped inside outer navy border)
-    ftr_h = 132
-    ftr_y0 = card_y1 - ftr_h - 5
-    ftr_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    fd = ImageDraw.Draw(ftr_layer)
-    fd.rounded_rectangle([card_x0 + 5, ftr_y0, card_x1 - 5, card_y1 - 5], radius=40, fill=NAVY_DARK)
-    fd.rectangle([card_x0 + 5, ftr_y0, card_x1 - 5, ftr_y0 + 48], fill=NAVY_DARK)
-    img.alpha_composite(ftr_layer)
-
-    # Re-stroke outer rounded border on top so header/footer corners sit seamlessly flush
+    # Re-stroke outer rounded border on top so header corners sit seamlessly flush
     draw.rounded_rectangle([card_x0, card_y0, card_x1, card_y1], radius=48, outline=NAVY, width=10)
-
-    f_ftr1 = _load_font(28, bold=True)
-    f_ftr2 = _load_font(22, bold=False)
-    _draw_centered_text(draw, ftr_y0 + 24, "Takes 30 seconds  •  No Login Required", f_ftr1, AMBER, W)
-    # Show clean base URL in footer (full ?fleet=&bus= query stays encoded inside the QR)
-    disp = _short_display_url(url.split("?", 1)[0])
-    if len(disp) > 58:
-        disp = disp[:55] + "..."
-    _draw_centered_text(draw, ftr_y0 + 72, disp, f_ftr2, (226, 232, 240), W)
 
     out = io.BytesIO()
     img.convert("RGB").save(out, format="PNG", dpi=(300, 300), optimize=True)
@@ -491,8 +470,8 @@ def download_all_buses_pdf(
     cell_w = (page_w - margin_x * 2 - gap_x * (cols - 1)) / cols
     cell_h = (page_h - margin_y * 2 - gap_y * (rows_per_page - 1)) / rows_per_page
 
-    # Preserve sticker aspect ratio 1200:1680 (5:7)
-    aspect = 1200.0 / 1680.0
+    # Preserve sticker aspect ratio 1200:1540
+    aspect = 1200.0 / 1540.0
     if cell_w / cell_h > aspect:
         draw_h = cell_h - 6
         draw_w = draw_h * aspect

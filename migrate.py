@@ -1368,6 +1368,33 @@ MIGRATION_STEPS = [
         ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS custom_answers JSONB NOT NULL DEFAULT '{}'::jsonb;
         ALTER TABLE transport_feedback_responses ALTER COLUMN rating_overall DROP NOT NULL;
         """
+    ),
+    (
+        "Transport Feedback Email Confirmation Settings & Delivery Status Columns",
+        """
+        CREATE TABLE IF NOT EXISTS transport_feedback_email_settings (
+            id INT PRIMARY KEY DEFAULT 1,
+            is_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+            smtp_host VARCHAR(255) NOT NULL DEFAULT 'smtp.gmail.com',
+            smtp_port INT NOT NULL DEFAULT 587,
+            encryption VARCHAR(16) NOT NULL DEFAULT 'tls',
+            smtp_username VARCHAR(255) NOT NULL DEFAULT '',
+            smtp_password TEXT NOT NULL DEFAULT '',
+            from_name VARCHAR(160) NOT NULL DEFAULT 'Rathinam Transport Team',
+            from_email VARCHAR(255) NOT NULL DEFAULT '',
+            reply_to VARCHAR(255) NOT NULL DEFAULT '',
+            cc_emails TEXT NOT NULL DEFAULT '',
+            subject_template VARCHAR(255) NOT NULL DEFAULT 'Feedback Received ({ticket_ref}) - Rathinam Campus Transport',
+            intro_message TEXT NOT NULL DEFAULT 'Thank you for sharing your feedback with Rathinam Group of Institutions. We have received your submission and our transport operations team will review it shortly.',
+            include_form_details BOOLEAN NOT NULL DEFAULT TRUE,
+            updated_by VARCHAR(120) NOT NULL DEFAULT '',
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        INSERT INTO transport_feedback_email_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS email_status VARCHAR(24) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS email_sent_at TIMESTAMP;
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS email_error TEXT NOT NULL DEFAULT '';
+        """
     )
 ]
 

@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, Form, Response, Request
+from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, Form, Response, Request, BackgroundTasks
 from fastapi.responses import FileResponse, JSONResponse
 import os
 import csv
@@ -21,6 +21,7 @@ import migrate
 import presentation_service
 import transport_feedback_master
 import transport_feedback_qr
+import transport_feedback_email
 import security
 
 _docs_enabled = security.is_api_docs_enabled()
@@ -35,6 +36,7 @@ app = FastAPI(
 app.include_router(presentation_service.router)
 app.include_router(transport_feedback_master.router)
 app.include_router(transport_feedback_qr.router)
+app.include_router(transport_feedback_email.router)
 
 # Primary media storage directory (all new uploads saved under backend/media/<dept>/...)
 media_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "media")
@@ -13725,7 +13727,7 @@ def get_transport_feedback_form_options(request: Request):
 
 
 @app.post("/api/transport/feedback/submit")
-def submit_transport_feedback(req: TransportFeedbackSubmitRequest, request: Request):
+def submit_transport_feedback(req: TransportFeedbackSubmitRequest, request: Request, background_tasks: BackgroundTasks):
     """Public student feedback submission endpoint (validated dynamically against active master questions)."""
     ip = security.get_client_ip(request)
     security.check_sensitive_rate_limit(ip, "tfb_submit", max_hits=10, window_s=60)
@@ -13880,6 +13882,27 @@ def submit_transport_feedback(req: TransportFeedbackSubmitRequest, request: Requ
         finally:
             db.release_db_connection(conn)
 
+        background_tasks.add_task(
+            transport_feedback_email.send_student_confirmation_email_bg,
+            new_id,
+            {
+                "ticket_ref": ticket_ref,
+                "submission_type": sub_type,
+                "student_name": s_name,
+                "roll_no": s_roll,
+                "email": s_email,
+                "fleet": fleet_match,
+                "vehicle_no": veh_no,
+                "route": route_val,
+                "boarding_point": boarding,
+                "travel_date": t_date.isoformat() if t_date else "",
+                "submitted_at": datetime.now().strftime("%d-%m-%Y %I:%M %p"),
+                "comments": comments,
+                "custom_answers": cleaned_answers,
+            },
+            active_questions,
+        )
+
         return {
             "status": "success",
             "id": new_id,
@@ -13908,7 +13931,8 @@ def _query_transport_feedback_rows(
         SELECT id, ticket_ref, fleet, vehicle_no, route, boarding_point, travel_date,
                student_name, roll_no, email, submission_type, feedback_type,
                q_on_time, q_safe_driving, q_polite_staff, q_sufficient_seats, q_changes_communicated,
-               rating_overall, comments, custom_answers, status, admin_note, reviewed_by, created_at, updated_at
+               rating_overall, comments, custom_answers, status, admin_note, reviewed_by,
+               email_status, email_sent_at, email_error, created_at, updated_at
         FROM transport_feedback_responses
         ORDER BY created_at DESC, id DESC;
         """
@@ -13957,6 +13981,9 @@ def _query_transport_feedback_rows(
             "status": str(r.get("status") or "New"),
             "admin_note": str(r.get("admin_note") or ""),
             "reviewed_by": str(r.get("reviewed_by") or ""),
+            "email_status": str(r.get("email_status") or ""),
+            "email_sent_at": r.get("email_sent_at").isoformat() if r.get("email_sent_at") else "",
+            "email_error": str(r.get("email_error") or ""),
             "created_at": ca.isoformat() if ca else "",
             "updated_at": ua.isoformat() if ua else "",
         }

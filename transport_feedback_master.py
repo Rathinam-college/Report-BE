@@ -133,18 +133,29 @@ def ensure_master_tables_and_seed() -> None:
                 ALTER TABLE transport_feedback_master_questions ADD COLUMN IF NOT EXISTS section VARCHAR(24) NOT NULL DEFAULT 'feedback';
                 """
             )
-            # One-time seed for fleets if table is empty
+            # One-time seed for fleets if table is empty (only University active on public form)
             cur.execute("SELECT COUNT(*) FROM transport_feedback_master_fleets;")
             if (cur.fetchone()[0] or 0) == 0:
                 for fname, flabel, ord_i in DEFAULT_FLEETS:
                     cur.execute(
                         """
                         INSERT INTO transport_feedback_master_fleets (fleet_name, display_label, is_active, display_order)
-                        VALUES (%s, %s, TRUE, %s)
+                        VALUES (%s, %s, %s, %s)
                         ON CONFLICT (fleet_name) DO NOTHING;
                         """,
-                        (fname, flabel, ord_i),
+                        (fname, flabel, fname.lower() == "university", ord_i),
                     )
+            else:
+                cur.execute(
+                    """
+                    UPDATE transport_feedback_master_fleets
+                    SET is_active = TRUE
+                    WHERE LOWER(fleet_name) = 'university' AND is_active IS FALSE;
+                    UPDATE transport_feedback_master_fleets
+                    SET is_active = FALSE
+                    WHERE LOWER(fleet_name) IN ('rps', 'kpm') AND is_active IS TRUE;
+                    """
+                )
 
             # One-time seed for buses from existing transport_vehicle_entries if empty
             cur.execute("SELECT COUNT(*) FROM transport_feedback_master_buses;")
@@ -262,7 +273,7 @@ def get_live_form_options_payload() -> Dict[str, Any]:
         """
         SELECT id, fleet_name, display_label, display_order
         FROM transport_feedback_master_fleets
-        WHERE is_active = TRUE
+        WHERE is_active = TRUE AND LOWER(fleet_name) = 'university'
         ORDER BY display_order ASC, id ASC;
         """
     ) or []

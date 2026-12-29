@@ -1414,6 +1414,13 @@ MIGRATION_STEPS = [
         ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS vehicle_damage_remark TEXT NOT NULL DEFAULT '';
         ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS vehicle_damage_image VARCHAR(500) NOT NULL DEFAULT '';
         """
+    ),
+    (
+        "Transport Feedback Form Restrict Active Fleet to University Only",
+        """
+        UPDATE transport_feedback_master_fleets SET is_active = TRUE WHERE LOWER(fleet_name) = 'university';
+        UPDATE transport_feedback_master_fleets SET is_active = FALSE WHERE LOWER(fleet_name) IN ('rps', 'kpm');
+        """
     )
 ]
 

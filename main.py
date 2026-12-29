@@ -14078,6 +14078,18 @@ def submit_transport_feedback(req: TransportFeedbackSubmitRequest, request: Requ
         finally:
             db.release_db_connection(conn)
 
+        extra_email_fields = []
+        for extra_q in list(active_bus_fields) + list(active_student_fields):
+            ek = str(extra_q.get("question_key") or "")
+            if not ek or ek.startswith("sys_"):
+                continue
+            eval_raw = cleaned_answers.get(ek)
+            if eval_raw not in (None, "", []):
+                extra_email_fields.append({
+                    "label": str(extra_q.get("question_text") or ek),
+                    "value": ", ".join(str(x) for x in eval_raw) if isinstance(eval_raw, list) else str(eval_raw),
+                })
+
         background_tasks.add_task(
             transport_feedback_email.send_student_confirmation_email_bg,
             new_id,
@@ -14100,6 +14112,7 @@ def submit_transport_feedback(req: TransportFeedbackSubmitRequest, request: Requ
                 "vehicle_damage_type": dmg_type,
                 "vehicle_damage_remark": dmg_remark,
                 "vehicle_damage_image": dmg_image,
+                "extra_fields": extra_email_fields,
                 "comments": comments,
                 "custom_answers": cleaned_answers,
             },

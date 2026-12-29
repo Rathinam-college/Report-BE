@@ -210,6 +210,19 @@ def _build_confirmation_email(
         or "Thank you for sharing your feedback with Rathinam Group of Institutions. We have received your submission and our transport operations team will review it shortly."
     ).strip()
 
+    extra_fields = [
+        ef for ef in (submission.get("extra_fields") or [])
+        if isinstance(ef, dict) and ef.get("label") and ef.get("value") not in (None, "")
+    ]
+    on_time_issue = str(submission.get("on_time_issue") or "").strip()
+    on_time_remark = str(submission.get("on_time_remark") or "").strip()
+    safe_driving_issue = str(submission.get("safe_driving_issue") or "").strip()
+    safe_driving_remark = str(submission.get("safe_driving_remark") or "").strip()
+    damage_type = str(submission.get("vehicle_damage_type") or "").strip()
+    damage_remark = str(submission.get("vehicle_damage_remark") or "").strip()
+    damage_image_ref = str(submission.get("vehicle_damage_image") or "").strip()
+    has_damage_photo = bool(damage_type and damage_type != "No" and damage_image_ref)
+
     text_lines = [
         "RATHINAM GROUP OF INSTITUTIONS — CAMPUS TRANSPORT FEEDBACK",
         "=" * 60,
@@ -233,6 +246,10 @@ def _build_confirmation_email(
             f"Route         : {route}",
             f"Boarding Stop : {boarding_point}",
             f"Travel Date   : {travel_date}",
+        ]
+        for ef in extra_fields:
+            text_lines.append(f"{ef['label']:<14}: {ef['value']}")
+        text_lines += [
             "",
             "--- YOUR SUBMITTED ANSWERS ---",
         ]
@@ -246,20 +263,20 @@ def _build_confirmation_email(
             text_lines.append(f"{idx}. {qtxt}: {ans_str}")
         if comments:
             text_lines += ["", f"Suggestions ({sub_type}): {comments}"]
-        if submission.get("on_time_issue"):
-            text_lines += [f"On-Time Issue : {submission['on_time_issue']}"]
-            if submission.get("on_time_remark"):
-                text_lines += [f"On-Time Remark: {submission['on_time_remark']}"]
-        if submission.get("safe_driving_issue"):
-            text_lines += [f"Safety Issue  : {submission['safe_driving_issue']}"]
-            if submission.get("safe_driving_remark"):
-                text_lines += [f"Safety Remark : {submission['safe_driving_remark']}"]
-        if submission.get("vehicle_damage_type") and submission.get("vehicle_damage_type") != "No":
-            text_lines += [f"Vehicle Damage: {submission['vehicle_damage_type']}"]
-            if submission.get("vehicle_damage_remark"):
-                text_lines += [f"Damage Remark : {submission['vehicle_damage_remark']}"]
-            if submission.get("vehicle_damage_image"):
-                text_lines += ["Damage Photo  : Attached & saved for transport team review"]
+        if on_time_issue:
+            text_lines += [f"On-Time Issue : {on_time_issue}"]
+            if on_time_remark:
+                text_lines += [f"On-Time Remark: {on_time_remark}"]
+        if safe_driving_issue:
+            text_lines += [f"Safety Issue  : {safe_driving_issue}"]
+            if safe_driving_remark:
+                text_lines += [f"Safety Remark : {safe_driving_remark}"]
+        if damage_type and damage_type != "No":
+            text_lines += [f"Vehicle Damage: {damage_type}"]
+            if damage_remark:
+                text_lines += [f"Damage Remark : {damage_remark}"]
+            if has_damage_photo:
+                text_lines += ["Damage Photo  : Attached to this email"]
     text_lines += [
         "",
         "Regards,",
@@ -280,8 +297,10 @@ def _build_confirmation_email(
             ("Route Name", route or "—"),
             ("Boarding Point / Stop", boarding_point or "—"),
             ("Travel Date", travel_date or "—"),
-            ("Submitted On", submitted_at),
         ]
+        for ef in extra_fields:
+            meta_rows.append((str(ef["label"]), str(ef["value"])))
+        meta_rows.append(("Submitted On", submitted_at))
         meta_trs = "".join(
             f"""
             <tr>
@@ -322,6 +341,33 @@ def _build_confirmation_email(
             </tr>
             """
 
+        extra_cards_html = ""
+        if on_time_issue:
+            extra_cards_html += f"""
+            <div style="margin-top:12px;padding:12px 14px;background:#fffbeb;border:1px solid #fcd34d;border-left:4px solid #d97706;border-radius:8px;">
+              <div style="font-size:11px;font-weight:800;color:#92400e;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:4px;">Delay / Punctuality Issue: {e(on_time_issue)}</div>
+              <div style="font-size:13px;color:#0f172a;line-height:1.5;white-space:pre-wrap;">{e(on_time_remark or 'No additional remark provided.')}</div>
+            </div>
+            """
+        if safe_driving_issue:
+            extra_cards_html += f"""
+            <div style="margin-top:12px;padding:12px 14px;background:#fef2f2;border:1px solid #fca5a5;border-left:4px solid #dc2626;border-radius:8px;">
+              <div style="font-size:11px;font-weight:800;color:#991b1b;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:4px;">Safety / Driving Issue: {e(safe_driving_issue)}</div>
+              <div style="font-size:13px;color:#0f172a;line-height:1.5;white-space:pre-wrap;">{e(safe_driving_remark or 'No additional remark provided.')}</div>
+            </div>
+            """
+        if damage_type and damage_type != "No":
+            photo_html = ""
+            if has_damage_photo:
+                photo_html = '<div style="margin-top:10px;"><img src="cid:damage_photo" alt="Vehicle Damage Photo" style="max-width:100%;max-height:320px;border-radius:8px;border:1px solid #fdba74;display:block;" /></div>'
+            extra_cards_html += f"""
+            <div style="margin-top:12px;padding:12px 14px;background:#fff7ed;border:1px solid #fdba74;border-left:4px solid #ea580c;border-radius:8px;">
+              <div style="font-size:11px;font-weight:800;color:#9a3412;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:4px;">Vehicle Damage Inside / Outside: {e(damage_type)}</div>
+              <div style="font-size:13px;color:#0f172a;line-height:1.5;white-space:pre-wrap;">{e(damage_remark or 'No remark provided.')}</div>
+              {photo_html}
+            </div>
+            """
+
         comments_block = ""
         if comments:
             comments_block = f"""
@@ -341,6 +387,7 @@ def _build_confirmation_email(
         <table width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #e2e8f0;border-radius:10px;border-collapse:separate;overflow:hidden;background:#ffffff;">
           {ans_trs}
         </table>
+        {extra_cards_html}
         {comments_block}
         """
 
@@ -406,6 +453,32 @@ def _build_confirmation_email(
     return subject, plain_body, html_body
 
 
+def _resolve_damage_image_bytes(image_ref: str) -> Optional[Tuple[bytes, str, str]]:
+    """Safely load uploaded vehicle damage photo bytes from backend/media/transport/feedback_damage/."""
+    prefix = "/api/transport/feedback/damage-image/"
+    ref = str(image_ref or "").strip()
+    if not ref.startswith(prefix):
+        return None
+    fname = ref[len(prefix):]
+    if not re.match(r"^damage_[0-9_]+_[a-f0-9]+\.(jpg|jpeg|png|webp)$", fname):
+        return None
+    media_root = os.path.realpath(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "media", "transport", "feedback_damage")
+    )
+    target = os.path.realpath(os.path.join(media_root, fname))
+    try:
+        if os.path.commonpath((media_root, target)) != media_root or not os.path.isfile(target):
+            return None
+    except ValueError:
+        return None
+    if os.path.getsize(target) > 5 * 1024 * 1024:
+        return None
+    ext = os.path.splitext(fname)[1].lower()
+    subtype = "jpeg" if ext in (".jpg", ".jpeg") else ("webp" if ext == ".webp" else "png")
+    with open(target, "rb") as fh:
+        return fh.read(), subtype, fname
+
+
 def _send_via_smtp(
     settings: Dict[str, Any],
     to_email: str,
@@ -413,6 +486,7 @@ def _send_via_smtp(
     plain_body: str,
     html_body: str,
     cc_list: Optional[List[str]] = None,
+    inline_image: Optional[Tuple[bytes, str, str]] = None,
 ) -> None:
     host = _clean_header(settings.get("smtp_host") or "", 200)
     port = int(settings.get("smtp_port") or 587)
@@ -446,6 +520,10 @@ def _send_via_smtp(
 
     msg.set_content(plain_body)
     msg.add_alternative(html_body, subtype="html")
+    if inline_image:
+        img_bytes, img_subtype, img_fname = inline_image
+        html_part = msg.get_payload()[1]
+        html_part.add_related(img_bytes, maintype="image", subtype=img_subtype, cid="<damage_photo>", filename=img_fname)
 
     ssl_ctx = ssl.create_default_context()
     attempts: List[Tuple[int, str]] = [(port, enc)]
@@ -623,7 +701,11 @@ def send_student_confirmation_email_bg(
             cc_list = [p.strip() for p in re.split(r"[,;\s]+", raw_cc) if _is_valid_email(p.strip())]
 
         subject, plain_body, html_body = _build_confirmation_email(settings, submission, questions)
-        _send_via_smtp(settings, student_email, subject, plain_body, html_body, cc_list=cc_list)
+        inline_img = None
+        dmg_t = str(submission.get("vehicle_damage_type") or "").strip()
+        if dmg_t and dmg_t != "No" and submission.get("vehicle_damage_image"):
+            inline_img = _resolve_damage_image_bytes(str(submission.get("vehicle_damage_image") or ""))
+        _send_via_smtp(settings, student_email, subject, plain_body, html_body, cc_list=cc_list, inline_image=inline_img)
         _update_response_email_status(response_id, "sent")
     except Exception as ex:
         _update_response_email_status(response_id, "failed", str(ex))

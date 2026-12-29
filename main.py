@@ -13636,6 +13636,13 @@ def _ensure_transport_feedback_table():
         ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS q_sufficient_seats VARCHAR(24) NOT NULL DEFAULT '';
         ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS q_changes_communicated VARCHAR(24) NOT NULL DEFAULT '';
         ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS custom_answers JSONB NOT NULL DEFAULT '{}'::jsonb;
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS safe_driving_issue VARCHAR(120) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS safe_driving_remark TEXT NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS on_time_issue VARCHAR(120) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS on_time_remark TEXT NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS vehicle_damage_type VARCHAR(60) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS vehicle_damage_remark TEXT NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS vehicle_damage_image VARCHAR(500) NOT NULL DEFAULT '';
         ALTER TABLE transport_feedback_responses ALTER COLUMN rating_overall DROP NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_tfb_created_at ON transport_feedback_responses(created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_tfb_fleet ON transport_feedback_responses(fleet);
@@ -13709,6 +13716,95 @@ class TransportFeedbackSubmitRequest(BaseModel):
     rating_route: Optional[int] = None
     comments: Optional[Any] = ""
     custom_answers: Optional[Dict[str, Any]] = None
+    safe_driving_issue: Optional[str] = ""
+    safe_driving_remark: Optional[str] = ""
+    on_time_issue: Optional[str] = ""
+    on_time_remark: Optional[str] = ""
+    vehicle_damage_type: Optional[str] = ""
+    vehicle_damage_remark: Optional[str] = ""
+    vehicle_damage_image: Optional[str] = ""
+
+
+TFB_SAFE_DRIVING_ISSUES = [
+    "Driver Complaint",
+    "Rough Driver",
+    "Rash Driving",
+    "Misbehaviour",
+    "Over Speeding",
+]
+TFB_ON_TIME_ISSUES = [
+    "Breakdown",
+    "Accident / Incident",
+    "Vehicle Delay",
+    "Not Pickup / Drop",
+]
+TFB_DAMAGE_TYPES = ["No", "Inside", "Outside", "Both"]
+TFB_DAMAGE_MEDIA_DIR = os.path.join(media_dir, "transport", "feedback_damage")
+os.makedirs(TFB_DAMAGE_MEDIA_DIR, exist_ok=True)
+TFB_DAMAGE_IMAGE_PREFIX = "/api/transport/feedback/damage-image/"
+TFB_MAX_DAMAGE_BYTES = 5 * 1024 * 1024
+
+
+def _tfb_is_low_answer(val: Any) -> bool:
+    if val is None or val == "":
+        return False
+    s = str(val).strip().lower()
+    if s == "no":
+        return True
+    try:
+        num = float(s)
+        return 0 < num <= 2
+    except ValueError:
+        return False
+
+
+def _tfb_sniff_image_ext(head: bytes) -> Optional[str]:
+    if head.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return ".webp"
+    return None
+
+
+@app.post("/api/transport/feedback/upload-damage-image")
+async def upload_transport_feedback_damage_image(request: Request, file: UploadFile = File(...)):
+    """Public rate-limited upload for vehicle damage photos saved under backend/media/transport/feedback_damage/."""
+    ip = security.get_client_ip(request)
+    security.check_sensitive_rate_limit(ip, "tfb_damage_upload", max_hits=15, window_s=60)
+    raw_name = os.path.basename(str(file.filename or ""))
+    ext = os.path.splitext(raw_name)[1].lower()
+    if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+        raise HTTPException(status_code=400, detail="Only JPG, PNG, or WebP images are allowed.")
+    data = await file.read(TFB_MAX_DAMAGE_BYTES + 1)
+    if not data:
+        raise HTTPException(status_code=400, detail="Uploaded image is empty.")
+    if len(data) > TFB_MAX_DAMAGE_BYTES:
+        raise HTTPException(status_code=400, detail="Image size must be 5 MB or less.")
+    sniffed = _tfb_sniff_image_ext(data[:16])
+    if not sniffed:
+        raise HTTPException(status_code=400, detail="Invalid image file content. Please upload a real JPG, PNG, or WebP photo.")
+    os.makedirs(TFB_DAMAGE_MEDIA_DIR, exist_ok=True)
+    safe_filename = f"damage_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}{sniffed}"
+    target_path = os.path.join(TFB_DAMAGE_MEDIA_DIR, safe_filename)
+    with open(target_path, "wb") as fh:
+        fh.write(data)
+    return {
+        "status": "success",
+        "filename": safe_filename,
+        "image_url": f"{TFB_DAMAGE_IMAGE_PREFIX}{safe_filename}",
+        "media_path": f"/media/transport/feedback_damage/{safe_filename}",
+    }
+
+
+@app.get("/api/transport/feedback/damage-image/{filename}")
+def serve_transport_feedback_damage_image(filename: str):
+    """Protected endpoint: serves vehicle damage photo from backend/media/transport/feedback_damage/."""
+    clean_name = os.path.basename(str(filename or ""))
+    if not clean_name or clean_name != filename or not re.match(r"^[a-zA-Z0-9_.-]+$", clean_name):
+        raise HTTPException(status_code=400, detail="Invalid image filename")
+    return _serve_protected_file(TFB_DAMAGE_MEDIA_DIR, clean_name)
 
 
 class TransportFeedbackUpdateRequest(BaseModel):
@@ -13865,10 +13961,59 @@ def submit_transport_feedback(req: TransportFeedbackSubmitRequest, request: Requ
         r_overall = int(r_overall_raw) if isinstance(r_overall_raw, (int, float)) and 1 <= int(r_overall_raw) <= 5 else None
 
         veh_no = str(req.vehicle_no or "").strip()[:80]
-        if not veh_no:
-            raise HTTPException(status_code=400, detail="Please select or enter a Bus / Vehicle Number")
         route_val = str(req.route or "").strip()[:255]
+        if not route_val and not veh_no:
+            raise HTTPException(status_code=400, detail="Please select or enter a Route Name")
         boarding = str(req.boarding_point or "").strip()[:160]
+
+        # Conditional follow-up complaints for low ratings (<= 2 stars or "No")
+        safe_issue = ""
+        safe_remark = ""
+        if _tfb_is_low_answer(cleaned_answers.get("q_safe_driving", q_safe_driving)):
+            safe_issue = _tfb_validate_choice(
+                req.safe_driving_issue,
+                TFB_SAFE_DRIVING_ISSUES,
+                "Safety / Driving Complaint Type",
+                required=True,
+            )
+            safe_remark = str(req.safe_driving_remark or "").strip()[:1000]
+            cleaned_answers["safe_driving_issue"] = safe_issue
+            cleaned_answers["safe_driving_remark"] = safe_remark
+
+        on_time_issue = ""
+        on_time_remark = ""
+        if _tfb_is_low_answer(cleaned_answers.get("q_on_time", q_on_time)):
+            on_time_issue = _tfb_validate_choice(
+                req.on_time_issue,
+                TFB_ON_TIME_ISSUES,
+                "Delay / Punctuality Issue Type",
+                required=True,
+            )
+            on_time_remark = str(req.on_time_remark or "").strip()[:1000]
+            cleaned_answers["on_time_issue"] = on_time_issue
+            cleaned_answers["on_time_remark"] = on_time_remark
+
+        # Vehicle Damage Inside / Outside (optional; if Inside/Outside/Both, remark required + optional uploaded media image)
+        raw_dmg_type = str(req.vehicle_damage_type or "").strip()
+        dmg_type = _tfb_validate_choice(raw_dmg_type, TFB_DAMAGE_TYPES, "Vehicle Damage Inside / Outside", required=False) if raw_dmg_type else ""
+        dmg_remark = ""
+        dmg_image = ""
+        if dmg_type in ("Inside", "Outside", "Both"):
+            dmg_remark = str(req.vehicle_damage_remark or "").strip()[:1000]
+            if not dmg_remark:
+                raise HTTPException(status_code=400, detail="Please enter a remark describing the vehicle damage.")
+            raw_img = str(req.vehicle_damage_image or "").strip()[:500]
+            if raw_img:
+                if not raw_img.startswith(TFB_DAMAGE_IMAGE_PREFIX):
+                    raise HTTPException(status_code=400, detail="Invalid vehicle damage image reference.")
+                img_fname = raw_img[len(TFB_DAMAGE_IMAGE_PREFIX):]
+                if not re.match(r"^damage_[0-9_]+_[a-f0-9]+\.(jpg|png|webp)$", img_fname):
+                    raise HTTPException(status_code=400, detail="Invalid vehicle damage image filename.")
+                dmg_image = f"{TFB_DAMAGE_IMAGE_PREFIX}{img_fname}"
+            cleaned_answers["vehicle_damage_type"] = dmg_type
+            cleaned_answers["vehicle_damage_remark"] = dmg_remark
+            if dmg_image:
+                cleaned_answers["vehicle_damage_image"] = dmg_image
 
         t_date = None
         if req.travel_date and str(req.travel_date).strip():
@@ -13879,9 +14024,9 @@ def submit_transport_feedback(req: TransportFeedbackSubmitRequest, request: Requ
                 raise HTTPException(status_code=400, detail="Travel date must use YYYY-MM-DD format")
 
         no_answers = sum(1 for a in (q_on_time, q_safe_driving, q_polite_staff, q_sufficient_seats, q_changes_comm) if a == "No")
-        if q_safe_driving == "No":
+        if q_safe_driving == "No" or safe_issue or dmg_type in ("Inside", "Outside", "Both"):
             type_val = "Safety Concern"
-        elif no_answers > 0 or (r_overall is not None and r_overall <= 2):
+        elif no_answers > 0 or on_time_issue or (r_overall is not None and r_overall <= 2):
             type_val = "Complaint"
         elif r_overall is not None and r_overall >= 4:
             type_val = "Appreciation"
@@ -13898,6 +14043,8 @@ def submit_transport_feedback(req: TransportFeedbackSubmitRequest, request: Requ
                         student_name, roll_no, email, department_class, contact_info, is_anonymous,
                         submission_type, feedback_type, issue_tags,
                         q_on_time, q_safe_driving, q_polite_staff, q_sufficient_seats, q_changes_communicated,
+                        safe_driving_issue, safe_driving_remark, on_time_issue, on_time_remark,
+                        vehicle_damage_type, vehicle_damage_remark, vehicle_damage_image,
                         rating_overall, comments, custom_answers, status, ip_address
                     )
                     VALUES (
@@ -13905,6 +14052,8 @@ def submit_transport_feedback(req: TransportFeedbackSubmitRequest, request: Requ
                         %s, %s, %s, '', %s, FALSE,
                         %s, %s, '[]'::jsonb,
                         %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s,
+                        %s, %s, %s,
                         %s, %s, %s::jsonb, 'New', %s
                     )
                     RETURNING id;
@@ -13914,6 +14063,8 @@ def submit_transport_feedback(req: TransportFeedbackSubmitRequest, request: Requ
                         s_name, s_roll, s_email, s_email,
                         sub_type, type_val,
                         q_on_time, q_safe_driving, q_polite_staff, q_sufficient_seats, q_changes_comm,
+                        safe_issue, safe_remark, on_time_issue, on_time_remark,
+                        dmg_type, dmg_remark, dmg_image,
                         r_overall, comments, json.dumps(cleaned_answers), ip,
                     ),
                 )
@@ -13942,6 +14093,13 @@ def submit_transport_feedback(req: TransportFeedbackSubmitRequest, request: Requ
                 "boarding_point": boarding,
                 "travel_date": t_date.isoformat() if t_date else "",
                 "submitted_at": datetime.now().strftime("%d-%m-%Y %I:%M %p"),
+                "safe_driving_issue": safe_issue,
+                "safe_driving_remark": safe_remark,
+                "on_time_issue": on_time_issue,
+                "on_time_remark": on_time_remark,
+                "vehicle_damage_type": dmg_type,
+                "vehicle_damage_remark": dmg_remark,
+                "vehicle_damage_image": dmg_image,
                 "comments": comments,
                 "custom_answers": cleaned_answers,
             },
@@ -13976,6 +14134,8 @@ def _query_transport_feedback_rows(
         SELECT id, ticket_ref, fleet, vehicle_no, route, boarding_point, travel_date,
                student_name, roll_no, email, submission_type, feedback_type,
                q_on_time, q_safe_driving, q_polite_staff, q_sufficient_seats, q_changes_communicated,
+               safe_driving_issue, safe_driving_remark, on_time_issue, on_time_remark,
+               vehicle_damage_type, vehicle_damage_remark, vehicle_damage_image,
                rating_overall, comments, custom_answers, status, admin_note, reviewed_by,
                email_status, email_sent_at, email_error, created_at, updated_at
         FROM transport_feedback_responses
@@ -14020,6 +14180,13 @@ def _query_transport_feedback_rows(
             "q_polite_staff": str(r.get("q_polite_staff") or ""),
             "q_sufficient_seats": str(r.get("q_sufficient_seats") or ""),
             "q_changes_communicated": str(r.get("q_changes_communicated") or ""),
+            "safe_driving_issue": str(r.get("safe_driving_issue") or ""),
+            "safe_driving_remark": str(r.get("safe_driving_remark") or ""),
+            "on_time_issue": str(r.get("on_time_issue") or ""),
+            "on_time_remark": str(r.get("on_time_remark") or ""),
+            "vehicle_damage_type": str(r.get("vehicle_damage_type") or ""),
+            "vehicle_damage_remark": str(r.get("vehicle_damage_remark") or ""),
+            "vehicle_damage_image": str(r.get("vehicle_damage_image") or ""),
             "rating_overall": int(r["rating_overall"]) if r.get("rating_overall") is not None else None,
             "comments": str(r.get("comments") or ""),
             "custom_answers": c_ans,
@@ -14238,13 +14405,23 @@ def delete_transport_feedback_response(feedback_id: int, request: Request):
             )
         _ensure_transport_feedback_table()
         existing = db.execute_query(
-            "SELECT id FROM transport_feedback_responses WHERE id = %s;",
+            "SELECT id, vehicle_damage_image FROM transport_feedback_responses WHERE id = %s;",
             (feedback_id,),
             fetch_all=False,
         )
         if not existing:
             raise HTTPException(status_code=404, detail="Feedback response not found")
         db.execute_commit("DELETE FROM transport_feedback_responses WHERE id = %s;", (feedback_id,))
+        dmg_ref = str(existing.get("vehicle_damage_image") or "")
+        if dmg_ref.startswith(TFB_DAMAGE_IMAGE_PREFIX):
+            fname = dmg_ref[len(TFB_DAMAGE_IMAGE_PREFIX):]
+            if re.match(r"^damage_[0-9_]+_[a-f0-9]+\.(jpg|png|webp)$", fname):
+                fpath = os.path.realpath(os.path.join(TFB_DAMAGE_MEDIA_DIR, fname))
+                if fpath.startswith(os.path.realpath(TFB_DAMAGE_MEDIA_DIR) + os.sep) and os.path.isfile(fpath):
+                    try:
+                        os.remove(fpath)
+                    except OSError:
+                        pass
         return {"status": "success", "id": feedback_id, "message": "Feedback response deleted"}
     except HTTPException:
         raise
@@ -14278,8 +14455,11 @@ def export_transport_feedback_csv(
             "Ticket Ref", "Submitted At", "Submission Type (New/Repeated)",
             "BUS Fleet / Institution", "Bus / Vehicle Number", "Route Name", "Boarding Point / Stop",
             "Travel Date", "Name", "Roll No", "Email",
-            "Arrive & Leave On Time?", "Safe Driving & Discipline?", "Polite & Professional Staff?",
+            "Arrive & Leave On Time?", "On-Time Issue", "On-Time Remark",
+            "Safe Driving & Discipline?", "Safety Issue", "Safety Remark",
+            "Polite & Professional Staff?",
             "Sufficient Seating Space?", "Route/Schedule Changes Communicated?",
+            "Vehicle Damage (Inside/Outside)", "Vehicle Damage Remark", "Vehicle Damage Image",
             "Overall Satisfaction (1-5)", "Suggestions",
         ]
         + [_tfb_csv_safe(q["question_text"]) for q in extra_qs]
@@ -14307,10 +14487,17 @@ def export_transport_feedback_csv(
                 _tfb_csv_safe(r["roll_no"]),
                 _tfb_csv_safe(r["email"]),
                 _tfb_csv_safe(r["q_on_time"]),
+                _tfb_csv_safe(r.get("on_time_issue", "")),
+                _tfb_csv_safe(r.get("on_time_remark", "")),
                 _tfb_csv_safe(r["q_safe_driving"]),
+                _tfb_csv_safe(r.get("safe_driving_issue", "")),
+                _tfb_csv_safe(r.get("safe_driving_remark", "")),
                 _tfb_csv_safe(r["q_polite_staff"]),
                 _tfb_csv_safe(r["q_sufficient_seats"]),
                 _tfb_csv_safe(r["q_changes_communicated"]),
+                _tfb_csv_safe(r.get("vehicle_damage_type", "")),
+                _tfb_csv_safe(r.get("vehicle_damage_remark", "")),
+                _tfb_csv_safe(r.get("vehicle_damage_image", "")),
                 r["rating_overall"] if r["rating_overall"] is not None else "",
                 _tfb_csv_safe(r["comments"]),
             ]

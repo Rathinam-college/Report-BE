@@ -246,6 +246,20 @@ def _build_confirmation_email(
             text_lines.append(f"{idx}. {qtxt}: {ans_str}")
         if comments:
             text_lines += ["", f"Suggestions ({sub_type}): {comments}"]
+        if submission.get("on_time_issue"):
+            text_lines += [f"On-Time Issue : {submission['on_time_issue']}"]
+            if submission.get("on_time_remark"):
+                text_lines += [f"On-Time Remark: {submission['on_time_remark']}"]
+        if submission.get("safe_driving_issue"):
+            text_lines += [f"Safety Issue  : {submission['safe_driving_issue']}"]
+            if submission.get("safe_driving_remark"):
+                text_lines += [f"Safety Remark : {submission['safe_driving_remark']}"]
+        if submission.get("vehicle_damage_type") and submission.get("vehicle_damage_type") != "No":
+            text_lines += [f"Vehicle Damage: {submission['vehicle_damage_type']}"]
+            if submission.get("vehicle_damage_remark"):
+                text_lines += [f"Damage Remark : {submission['vehicle_damage_remark']}"]
+            if submission.get("vehicle_damage_image"):
+                text_lines += ["Damage Photo  : Attached & saved for transport team review"]
     text_lines += [
         "",
         "Regards,",

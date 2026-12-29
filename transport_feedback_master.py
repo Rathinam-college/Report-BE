@@ -29,7 +29,7 @@ VALID_SECTIONS = ("bus", "student", "feedback")
 
 CORE_LOCKED_KEYS = {
     "sys_fleet",
-    "sys_vehicle_no",
+    "sys_route",
     "sys_email",
     "sys_student_name",
     "sys_roll_no",
@@ -43,8 +43,8 @@ DEFAULT_FLEETS = [
 
 DEFAULT_BUS_FIELDS = [
     ("sys_fleet", "BUS Fleet / Institution", "dropdown", [], "", True, 1, "bus"),
-    ("sys_vehicle_no", "Bus / Vehicle Number", "dropdown", [], "", True, 2, "bus"),
-    ("sys_route", "Route Name", "short_answer", [], "Auto-filled or type route name", False, 3, "bus"),
+    ("sys_route", "Route Name", "short_answer", [], "Select your route name", True, 2, "bus"),
+    ("sys_vehicle_no", "Bus / Vehicle Number", "dropdown", [], "", False, 3, "bus"),
     ("sys_boarding_point", "Boarding Point / Stop", "dropdown", [], "e.g. Gandhipuram, Singanallur", False, 4, "bus"),
     ("sys_travel_date", "Travel Date", "date", [], "", False, 5, "bus"),
 ]
@@ -192,13 +192,17 @@ def ensure_master_tables_and_seed() -> None:
                         """,
                         (qkey, qsec, qtext, qtype, json.dumps(qopts), qph, qreq, qord),
                     )
-            # Ensure core bus selection stays required & visible on existing deployments
+            # Keep Route Name as core required field and hide Bus / Vehicle Number from student form
             cur.execute(
                 """
                 UPDATE transport_feedback_master_questions
                 SET is_required = TRUE, is_active = TRUE
-                WHERE question_key = 'sys_vehicle_no'
+                WHERE question_key = 'sys_route'
                   AND (is_required IS FALSE OR is_active IS FALSE);
+                UPDATE transport_feedback_master_questions
+                SET is_required = FALSE, is_active = FALSE
+                WHERE question_key = 'sys_vehicle_no'
+                  AND (is_required IS TRUE OR is_active IS TRUE);
                 """
             )
         conn.commit()

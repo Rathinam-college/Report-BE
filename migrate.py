@@ -1402,6 +1402,18 @@ MIGRATION_STEPS = [
         ALTER TABLE transport_feedback_master_questions ADD COLUMN IF NOT EXISTS section VARCHAR(24) NOT NULL DEFAULT 'feedback';
         UPDATE transport_feedback_master_questions SET section = 'feedback' WHERE section IS NULL OR TRIM(section) = '';
         """
+    ),
+    (
+        "Transport Feedback Low-Rating Issues, Remarks & Vehicle Damage Media",
+        """
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS safe_driving_issue VARCHAR(120) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS safe_driving_remark TEXT NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS on_time_issue VARCHAR(120) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS on_time_remark TEXT NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS vehicle_damage_type VARCHAR(60) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS vehicle_damage_remark TEXT NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS vehicle_damage_image VARCHAR(500) NOT NULL DEFAULT '';
+        """
     )
 ]
 

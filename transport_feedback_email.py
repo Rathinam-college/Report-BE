@@ -222,6 +222,9 @@ def _build_confirmation_email(
     on_time_remark = str(submission.get("on_time_remark") or "").strip()
     safe_driving_issue = str(submission.get("safe_driving_issue") or "").strip()
     safe_driving_remark = str(submission.get("safe_driving_remark") or "").strip()
+    seats_remark = str(custom_answers.get("seats_remark") or "").strip()
+    changes_remark = str(custom_answers.get("changes_remark") or "").strip()
+    overall_rating_remark = str(custom_answers.get("overall_rating_remark") or "").strip()
     damage_type = str(submission.get("vehicle_damage_type") or "").strip()
     damage_remark = str(submission.get("vehicle_damage_remark") or "").strip()
     damage_image_ref = str(submission.get("vehicle_damage_image") or "").strip()
@@ -275,6 +278,12 @@ def _build_confirmation_email(
             text_lines += [f"Safety Issue  : {safe_driving_issue}"]
             if safe_driving_remark:
                 text_lines += [f"Safety Remark : {safe_driving_remark}"]
+        if seats_remark:
+            text_lines += [f"Seats Reason  : {seats_remark}"]
+        if changes_remark:
+            text_lines += [f"Route Info Rsn: {changes_remark}"]
+        if overall_rating_remark:
+            text_lines += [f"Rating Reason : {overall_rating_remark}"]
         if damage_type and damage_type != "No":
             text_lines += [f"Vehicle Damage: {damage_type}"]
             if damage_remark:
@@ -358,6 +367,27 @@ def _build_confirmation_email(
             <div style="margin-top:12px;padding:12px 14px;background:#fef2f2;border:1px solid #fca5a5;border-left:4px solid #dc2626;border-radius:8px;">
               <div style="font-size:11px;font-weight:800;color:#991b1b;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:4px;">Safety / Driving Issue: {e(safe_driving_issue)}</div>
               <div style="font-size:13px;color:#0f172a;line-height:1.5;white-space:pre-wrap;">{e(safe_driving_remark or 'No additional remark provided.')}</div>
+            </div>
+            """
+        if seats_remark:
+            extra_cards_html += f"""
+            <div style="margin-top:12px;padding:12px 14px;background:#fffbeb;border:1px solid #fcd34d;border-left:4px solid #d97706;border-radius:8px;">
+              <div style="font-size:11px;font-weight:800;color:#92400e;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:4px;">Seating Space Reason</div>
+              <div style="font-size:13px;color:#0f172a;line-height:1.5;white-space:pre-wrap;">{e(seats_remark)}</div>
+            </div>
+            """
+        if changes_remark:
+            extra_cards_html += f"""
+            <div style="margin-top:12px;padding:12px 14px;background:#eef2ff;border:1px solid #a5b4fc;border-left:4px solid #4f46e5;border-radius:8px;">
+              <div style="font-size:11px;font-weight:800;color:#3730a3;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:4px;">Route / Schedule Change Reason</div>
+              <div style="font-size:13px;color:#0f172a;line-height:1.5;white-space:pre-wrap;">{e(changes_remark)}</div>
+            </div>
+            """
+        if overall_rating_remark:
+            extra_cards_html += f"""
+            <div style="margin-top:12px;padding:12px 14px;background:#fef2f2;border:1px solid #fca5a5;border-left:4px solid #dc2626;border-radius:8px;">
+              <div style="font-size:11px;font-weight:800;color:#991b1b;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:4px;">Overall Rating Reason</div>
+              <div style="font-size:13px;color:#0f172a;line-height:1.5;white-space:pre-wrap;">{e(overall_rating_remark)}</div>
             </div>
             """
         if damage_type and damage_type != "No":

@@ -13997,6 +13997,27 @@ def submit_transport_feedback(req: TransportFeedbackSubmitRequest, request: Requ
             cleaned_answers["on_time_issue"] = on_time_issue
             cleaned_answers["on_time_remark"] = on_time_remark
 
+        # Conditional reasons for Q4 (Seats != Yes), Q5 (Route changes != Yes), Q6 (Overall rating 1..3 stars)
+        seats_ans = str(cleaned_answers.get("q_sufficient_seats", q_sufficient_seats) or "").strip()
+        if seats_ans and seats_ans.lower() != "yes":
+            seats_remark = str(incoming_answers.get("seats_remark") or "").strip()[:1000]
+            if not seats_remark:
+                raise HTTPException(status_code=400, detail="Please enter the reason for your seating space answer (Question 4).")
+            cleaned_answers["seats_remark"] = seats_remark
+
+        changes_ans = str(cleaned_answers.get("q_changes_communicated", q_changes_comm) or "").strip()
+        if changes_ans and changes_ans.lower() != "yes":
+            changes_remark = str(incoming_answers.get("changes_remark") or "").strip()[:1000]
+            if not changes_remark:
+                raise HTTPException(status_code=400, detail="Please enter the reason for your route / schedule change communication answer (Question 5).")
+            cleaned_answers["changes_remark"] = changes_remark
+
+        if r_overall is not None and r_overall <= 3:
+            overall_remark = str(incoming_answers.get("overall_rating_remark") or "").strip()[:1000]
+            if not overall_remark:
+                raise HTTPException(status_code=400, detail=f"Please enter the reason for your {r_overall}-star overall satisfaction rating (Question 6).")
+            cleaned_answers["overall_rating_remark"] = overall_remark
+
         # Vehicle Damage Inside / Outside (optional; if Inside/Outside/Both, remark required + optional uploaded media image)
         raw_dmg_type = str(req.vehicle_damage_type or "").strip()
         dmg_type = _tfb_validate_choice(raw_dmg_type, TFB_DAMAGE_TYPES, "Vehicle Damage Inside / Outside", required=False) if raw_dmg_type else ""
@@ -14585,9 +14606,10 @@ def export_transport_feedback_csv(
             "Arrive & Leave On Time?", "On-Time Issue", "On-Time Remark",
             "Safe Driving & Discipline?", "Safety Issue", "Safety Remark",
             "Polite & Professional Staff?",
-            "Sufficient Seating Space?", "Route/Schedule Changes Communicated?",
+            "Sufficient Seating Space?", "Seating Space Reason",
+            "Route/Schedule Changes Communicated?", "Route Changes Reason",
             "Vehicle Damage (Inside/Outside)", "Vehicle Damage Remark", "Vehicle Damage Image",
-            "Overall Satisfaction (1-5)", "Suggestions",
+            "Overall Satisfaction (1-5)", "Overall Rating Reason", "Suggestions",
         ]
         + [_tfb_csv_safe(q["question_text"]) for q in extra_qs]
         + ["Status", "Admin Note", "Reviewed By"]
@@ -14621,11 +14643,14 @@ def export_transport_feedback_csv(
                 _tfb_csv_safe(r.get("safe_driving_remark", "")),
                 _tfb_csv_safe(r["q_polite_staff"]),
                 _tfb_csv_safe(r["q_sufficient_seats"]),
+                _tfb_csv_safe(c_ans.get("seats_remark", "")),
                 _tfb_csv_safe(r["q_changes_communicated"]),
+                _tfb_csv_safe(c_ans.get("changes_remark", "")),
                 _tfb_csv_safe(r.get("vehicle_damage_type", "")),
                 _tfb_csv_safe(r.get("vehicle_damage_remark", "")),
                 _tfb_csv_safe(r.get("vehicle_damage_image", "")),
                 r["rating_overall"] if r["rating_overall"] is not None else "",
+                _tfb_csv_safe(c_ans.get("overall_rating_remark", "")),
                 _tfb_csv_safe(r["comments"]),
             ]
             + extra_vals
@@ -14817,9 +14842,10 @@ def export_transport_feedback_excel(
         + [
             "On Time?", "On-Time Issue", "On-Time Remark",
             "Safe Driving?", "Safety Issue", "Safety Remark",
-            "Polite Staff?", "Sufficient Seats?", "Route Changes Info?",
+            "Polite Staff?", "Sufficient Seats?", "Seats Reason",
+            "Route Changes Info?", "Route Changes Reason",
             "Vehicle Damage", "Damage Remark", "Damage Image Attached", "Damage Image Path",
-            "Overall Rating (1-5)", "Suggestions / Comments",
+            "Overall Rating (1-5)", "Overall Rating Reason", "Suggestions / Comments",
             "Status", "Resolution / Admin Remark", "Reviewed / Closed By", "Closed On",
             "Confirmation Email", "Closure Email",
         ]
@@ -14865,12 +14891,15 @@ def export_transport_feedback_excel(
                 _tfb_csv_safe(r.get("safe_driving_remark", "")),
                 _tfb_csv_safe(r.get("q_polite_staff", "")),
                 _tfb_csv_safe(r.get("q_sufficient_seats", "")),
+                _tfb_csv_safe(c_ans.get("seats_remark", "")),
                 _tfb_csv_safe(r.get("q_changes_communicated", "")),
+                _tfb_csv_safe(c_ans.get("changes_remark", "")),
                 _tfb_csv_safe(r.get("vehicle_damage_type", "") or "No"),
                 _tfb_csv_safe(r.get("vehicle_damage_remark", "")),
                 "Yes" if r.get("vehicle_damage_image") else "No",
                 _tfb_csv_safe(r.get("vehicle_damage_image", "")),
                 r["rating_overall"] if r.get("rating_overall") is not None else "",
+                _tfb_csv_safe(c_ans.get("overall_rating_remark", "")),
                 _tfb_csv_safe(r.get("comments", "")),
                 _tfb_csv_safe(r.get("status", "")),
                 _tfb_csv_safe(r.get("admin_note", "")),

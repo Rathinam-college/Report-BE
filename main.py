@@ -14442,13 +14442,20 @@ def update_transport_feedback_response(
         is_closing = new_status in ("Completed", "Resolved")
         was_closed = str(existing.get("status") or "") in ("Completed", "Resolved")
 
+        auth_u = getattr(request.state, "auth_user", None) or {}
+        is_admin = str(auth_u.get("role") or "").strip().lower() == "admin"
+        if was_closed and not is_admin:
+            raise HTTPException(
+                status_code=403,
+                detail="This feedback is already completed. Only an Admin can edit or reopen a completed feedback.",
+            )
+
         if is_closing and not new_note:
             raise HTTPException(
                 status_code=400,
                 detail="Please enter a resolution / closing remark before marking this feedback as Completed.",
             )
 
-        auth_u = getattr(request.state, "auth_user", None) or {}
         reviewer = str(auth_u.get("full_name") or auth_u.get("username") or "Admin")[:120]
 
         if is_closing:

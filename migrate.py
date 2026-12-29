@@ -1395,6 +1395,13 @@ MIGRATION_STEPS = [
         ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS email_sent_at TIMESTAMP;
         ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS email_error TEXT NOT NULL DEFAULT '';
         """
+    ),
+    (
+        "Transport Feedback 3-Section Master Fields (Bus Details, Student Details, Feedback)",
+        """
+        ALTER TABLE transport_feedback_master_questions ADD COLUMN IF NOT EXISTS section VARCHAR(24) NOT NULL DEFAULT 'feedback';
+        UPDATE transport_feedback_master_questions SET section = 'feedback' WHERE section IS NULL OR TRIM(section) = '';
+        """
     )
 ]
 

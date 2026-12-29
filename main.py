@@ -13735,7 +13735,52 @@ def submit_transport_feedback(req: TransportFeedbackSubmitRequest, request: Requ
         _ensure_transport_feedback_table()
         live_cfg = transport_feedback_master.get_live_form_options_payload()
         active_fleets = live_cfg["fleets"] or TFB_FLEETS
+        active_bus_fields = live_cfg.get("bus_fields") or []
+        active_student_fields = live_cfg.get("student_fields") or []
         active_questions = live_cfg["questions"] or []
+
+        # Validate custom fields added to Section 1 (Bus Details) & Section 2 (Student Details)
+        incoming_answers: Dict[str, Any] = dict(req.custom_answers or {})
+        cleaned_answers: Dict[str, Any] = {}
+        for extra_q in list(active_bus_fields) + list(active_student_fields):
+            qk = extra_q["question_key"]
+            if qk.startswith("sys_"):
+                continue
+            qtext = extra_q["question_text"]
+            qtype = extra_q["question_type"]
+            qopts = extra_q.get("options") or []
+            qreq = bool(extra_q.get("is_required"))
+            raw_val = incoming_answers.get(qk)
+            if qtype == "star_rating":
+                if raw_val is None or raw_val == "" or raw_val == 0:
+                    if qreq:
+                        raise HTTPException(status_code=400, detail=f"Please rate: {qtext}")
+                    continue
+                cleaned_answers[qk] = _tfb_clamp_rating(raw_val, required=qreq)
+            elif qtype == "checkboxes":
+                arr = raw_val if isinstance(raw_val, list) else ([raw_val] if raw_val else [])
+                valid_arr = [str(it or "").strip() for it in arr[:20] if str(it or "").strip() and (not qopts or str(it or "").strip() in qopts)]
+                if qreq and not valid_arr:
+                    raise HTTPException(status_code=400, detail=f"Please select at least one option for: {qtext}")
+                cleaned_answers[qk] = valid_arr
+            elif qtype in ("multiple_choice", "dropdown"):
+                s_val = str(raw_val or "").strip()
+                if not s_val:
+                    if qreq:
+                        raise HTTPException(status_code=400, detail=f"Please select: {qtext}")
+                    cleaned_answers[qk] = ""
+                else:
+                    matched = next((o for o in qopts if o.lower() == s_val.lower()), None) if qopts else s_val
+                    if qopts and not matched:
+                        raise HTTPException(status_code=400, detail=f"Invalid option selected for: {qtext}")
+                    cleaned_answers[qk] = str(matched)[:200]
+            else:
+                s_val = str(raw_val or "").strip()[:400]
+                if qreq and not s_val:
+                    raise HTTPException(status_code=400, detail=f"Please fill: {qtext}")
+                if qtype == "email" and s_val and "@" not in s_val:
+                    raise HTTPException(status_code=400, detail=f"Please enter a valid email for: {qtext}")
+                cleaned_answers[qk] = s_val
 
         fleet_raw = str(req.fleet or active_fleets[0]).strip()
         fleet_match = next((f for f in active_fleets if f.lower() == fleet_raw.lower()), None)
@@ -13755,7 +13800,6 @@ def submit_transport_feedback(req: TransportFeedbackSubmitRequest, request: Requ
             raise HTTPException(status_code=400, detail="Please enter a valid Email address")
 
         # Gather answers from both top-level legacy fields and custom_answers map
-        incoming_answers: Dict[str, Any] = dict(req.custom_answers or {})
         legacy_map = {
             "q_on_time": req.q_on_time,
             "q_safe_driving": req.q_safe_driving,
@@ -13769,7 +13813,6 @@ def submit_transport_feedback(req: TransportFeedbackSubmitRequest, request: Requ
             if k not in incoming_answers and v is not None and v != "":
                 incoming_answers[k] = v
 
-        cleaned_answers: Dict[str, Any] = {}
         for q in active_questions:
             qk = q["question_key"]
             qtext = q["question_text"]
@@ -13822,6 +13865,8 @@ def submit_transport_feedback(req: TransportFeedbackSubmitRequest, request: Requ
         r_overall = int(r_overall_raw) if isinstance(r_overall_raw, (int, float)) and 1 <= int(r_overall_raw) <= 5 else None
 
         veh_no = str(req.vehicle_no or "").strip()[:80]
+        if not veh_no:
+            raise HTTPException(status_code=400, detail="Please select or enter a Bus / Vehicle Number")
         route_val = str(req.route or "").strip()[:255]
         boarding = str(req.boarding_point or "").strip()[:160]
 
@@ -13996,7 +14041,7 @@ def _query_transport_feedback_rows(
     by_fleet_map: Dict[str, List[int]] = {}
     question_stats = []
     for q in master_questions:
-        if not q.get("is_active", True):
+        if not q.get("is_active", True) or q.get("section", "feedback") != "feedback":
             continue
         qkey = q["question_key"]
         qtype = q["question_type"]
@@ -14223,7 +14268,10 @@ def export_transport_feedback_csv(
     writer = csv.writer(buf)
     master_qs = data.get("questions") or []
     builtin_keys = {"q_on_time", "q_safe_driving", "q_polite_staff", "q_sufficient_seats", "q_changes_communicated", "rating_overall", "comments"}
-    extra_qs = [q for q in master_qs if q["question_key"] not in builtin_keys]
+    extra_qs = [
+        q for q in master_qs
+        if q["question_key"] not in builtin_keys and not str(q.get("question_key") or "").startswith("sys_")
+    ]
 
     writer.writerow(
         [

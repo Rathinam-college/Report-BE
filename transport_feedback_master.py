@@ -21,7 +21,19 @@ QUESTION_TYPES = [
     "star_rating",
     "short_answer",
     "paragraph",
+    "email",
+    "date",
 ]
+
+VALID_SECTIONS = ("bus", "student", "feedback")
+
+CORE_LOCKED_KEYS = {
+    "sys_fleet",
+    "sys_vehicle_no",
+    "sys_email",
+    "sys_student_name",
+    "sys_roll_no",
+}
 
 DEFAULT_FLEETS = [
     ("University", "University Fleet", 1),
@@ -29,14 +41,28 @@ DEFAULT_FLEETS = [
     ("KPM", "KPM Branch", 3),
 ]
 
+DEFAULT_BUS_FIELDS = [
+    ("sys_fleet", "BUS Fleet / Institution", "dropdown", [], "", True, 1, "bus"),
+    ("sys_vehicle_no", "Bus / Vehicle Number", "dropdown", [], "", True, 2, "bus"),
+    ("sys_route", "Route Name", "short_answer", [], "Auto-filled or type route name", False, 3, "bus"),
+    ("sys_boarding_point", "Boarding Point / Stop", "dropdown", [], "e.g. Gandhipuram, Singanallur", False, 4, "bus"),
+    ("sys_travel_date", "Travel Date", "date", [], "", False, 5, "bus"),
+]
+
+DEFAULT_STUDENT_FIELDS = [
+    ("sys_email", "Email", "email", [], "student@rathinam.in", True, 1, "student"),
+    ("sys_student_name", "Name", "short_answer", [], "Enter your full name", True, 2, "student"),
+    ("sys_roll_no", "Roll No", "short_answer", [], "Enter your roll number", True, 3, "student"),
+]
+
 DEFAULT_QUESTIONS = [
-    ("q_on_time", "Does the bus arrive and leave on time every day?", "multiple_choice", ["Yes", "Sometimes", "No"], "", True, 1),
-    ("q_safe_driving", "Do you feel safe during travel with proper driving and discipline maintained?", "multiple_choice", ["Yes", "Sometimes", "No"], "", True, 2),
-    ("q_polite_staff", "Are the driver and attender Polite and professional in their behaviour?", "multiple_choice", ["Yes", "Sometimes", "No"], "", True, 3),
-    ("q_sufficient_seats", "Do you get sufficient seating space available for all passengers every day?", "multiple_choice", ["Yes", "Sometimes", "No"], "", True, 4),
-    ("q_changes_communicated", "If any route or schedule changes communicated clearly and in advance?", "multiple_choice", ["Yes", "Sometimes", "No", "No Changes"], "", True, 5),
-    ("rating_overall", "How would you rate your overall satisfaction with our transport service?", "star_rating", [], "", True, 6),
-    ("comments", "Give any suggestions to improve our service:", "paragraph", [], "Write your suggestions or comments here...", False, 7),
+    ("q_on_time", "Does the bus arrive and leave on time every day?", "multiple_choice", ["Yes", "Sometimes", "No"], "", True, 1, "feedback"),
+    ("q_safe_driving", "Do you feel safe during travel with proper driving and discipline maintained?", "multiple_choice", ["Yes", "Sometimes", "No"], "", True, 2, "feedback"),
+    ("q_polite_staff", "Are the driver and attender Polite and professional in their behaviour?", "multiple_choice", ["Yes", "Sometimes", "No"], "", True, 3, "feedback"),
+    ("q_sufficient_seats", "Do you get sufficient seating space available for all passengers every day?", "multiple_choice", ["Yes", "Sometimes", "No"], "", True, 4, "feedback"),
+    ("q_changes_communicated", "If any route or schedule changes communicated clearly and in advance?", "multiple_choice", ["Yes", "Sometimes", "No", "No Changes"], "", True, 5, "feedback"),
+    ("rating_overall", "How would you rate your overall satisfaction with our transport service?", "star_rating", [], "", True, 6, "feedback"),
+    ("comments", "Give any suggestions to improve our service:", "paragraph", [], "Write your suggestions or comments here...", False, 7, "feedback"),
 ]
 
 _MASTER_READY = False
@@ -93,6 +119,7 @@ def ensure_master_tables_and_seed() -> None:
                 CREATE TABLE IF NOT EXISTS transport_feedback_master_questions (
                     id SERIAL PRIMARY KEY,
                     question_key VARCHAR(64) UNIQUE NOT NULL,
+                    section VARCHAR(24) NOT NULL DEFAULT 'feedback',
                     question_text TEXT NOT NULL,
                     question_type VARCHAR(30) NOT NULL DEFAULT 'multiple_choice',
                     options JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -103,6 +130,7 @@ def ensure_master_tables_and_seed() -> None:
                     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
+                ALTER TABLE transport_feedback_master_questions ADD COLUMN IF NOT EXISTS section VARCHAR(24) NOT NULL DEFAULT 'feedback';
                 """
             )
             # One-time seed for fleets if table is empty
@@ -123,19 +151,56 @@ def ensure_master_tables_and_seed() -> None:
             if (cur.fetchone()[0] or 0) == 0:
                 _sync_buses_from_ledger(cur)
 
-            # One-time seed for the 7 starter questions if empty
-            cur.execute("SELECT COUNT(*) FROM transport_feedback_master_questions;")
+            # One-time seed for the 7 starter feedback questions ONLY if feedback section is empty
+            cur.execute("SELECT COUNT(*) FROM transport_feedback_master_questions WHERE section = 'feedback';")
             if (cur.fetchone()[0] or 0) == 0:
-                for qkey, qtext, qtype, qopts, qph, qreq, qord in DEFAULT_QUESTIONS:
+                for qkey, qtext, qtype, qopts, qph, qreq, qord, qsec in DEFAULT_QUESTIONS:
                     cur.execute(
                         """
                         INSERT INTO transport_feedback_master_questions
-                            (question_key, question_text, question_type, options, placeholder, is_required, is_active, display_order)
-                        VALUES (%s, %s, %s, %s::jsonb, %s, %s, TRUE, %s)
+                            (question_key, section, question_text, question_type, options, placeholder, is_required, is_active, display_order)
+                        VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, TRUE, %s)
                         ON CONFLICT (question_key) DO NOTHING;
                         """,
-                        (qkey, qtext, qtype, json.dumps(qopts), qph, qreq, qord),
+                        (qkey, qsec, qtext, qtype, json.dumps(qopts), qph, qreq, qord),
                     )
+
+            # One-time seed for Bus Details section fields
+            cur.execute("SELECT COUNT(*) FROM transport_feedback_master_questions WHERE section = 'bus';")
+            if (cur.fetchone()[0] or 0) == 0:
+                for qkey, qtext, qtype, qopts, qph, qreq, qord, qsec in DEFAULT_BUS_FIELDS:
+                    cur.execute(
+                        """
+                        INSERT INTO transport_feedback_master_questions
+                            (question_key, section, question_text, question_type, options, placeholder, is_required, is_active, display_order)
+                        VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, TRUE, %s)
+                        ON CONFLICT (question_key) DO NOTHING;
+                        """,
+                        (qkey, qsec, qtext, qtype, json.dumps(qopts), qph, qreq, qord),
+                    )
+
+            # One-time seed for Student Details section fields
+            cur.execute("SELECT COUNT(*) FROM transport_feedback_master_questions WHERE section = 'student';")
+            if (cur.fetchone()[0] or 0) == 0:
+                for qkey, qtext, qtype, qopts, qph, qreq, qord, qsec in DEFAULT_STUDENT_FIELDS:
+                    cur.execute(
+                        """
+                        INSERT INTO transport_feedback_master_questions
+                            (question_key, section, question_text, question_type, options, placeholder, is_required, is_active, display_order)
+                        VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, TRUE, %s)
+                        ON CONFLICT (question_key) DO NOTHING;
+                        """,
+                        (qkey, qsec, qtext, qtype, json.dumps(qopts), qph, qreq, qord),
+                    )
+            # Ensure core bus selection stays required & visible on existing deployments
+            cur.execute(
+                """
+                UPDATE transport_feedback_master_questions
+                SET is_required = TRUE, is_active = TRUE
+                WHERE question_key = 'sys_vehicle_no'
+                  AND (is_required IS FALSE OR is_active IS FALSE);
+                """
+            )
         conn.commit()
         _MASTER_READY = True
     finally:
@@ -207,10 +272,11 @@ def get_live_form_options_payload() -> Dict[str, Any]:
     ) or []
     q_rows = db.execute_query(
         """
-        SELECT id, question_key, question_text, question_type, options, placeholder, is_required, display_order
+        SELECT id, question_key, COALESCE(NULLIF(section, ''), 'feedback') AS section,
+               question_text, question_type, options, placeholder, is_required, display_order
         FROM transport_feedback_master_questions
         WHERE is_active = TRUE
-        ORDER BY display_order ASC, id ASC;
+        ORDER BY section ASC, display_order ASC, id ASC;
         """
     ) or []
 
@@ -232,49 +298,78 @@ def get_live_form_options_payload() -> Dict[str, Any]:
             "boarding_points": _parse_json_list(b.get("boarding_points")),
         })
 
-    questions = [
-        {
+    bus_fields: List[Dict[str, Any]] = []
+    student_fields: List[Dict[str, Any]] = []
+    questions: List[Dict[str, Any]] = []
+
+    for q in q_rows:
+        sec = str(q.get("section") or "feedback").strip().lower()
+        item = {
             "id": int(q["id"]),
             "question_key": str(q["question_key"]),
+            "section": sec if sec in VALID_SECTIONS else "feedback",
             "question_text": str(q["question_text"]),
             "question_type": str(q["question_type"]),
             "options": _parse_json_list(q.get("options")),
             "placeholder": str(q.get("placeholder") or ""),
             "is_required": bool(q.get("is_required")),
+            "is_core": str(q["question_key"]) in CORE_LOCKED_KEYS,
             "display_order": int(q.get("display_order") or 0),
         }
-        for q in q_rows
-    ]
+        if item["section"] == "bus":
+            bus_fields.append(item)
+        elif item["section"] == "student":
+            student_fields.append(item)
+        else:
+            questions.append(item)
 
     return {
         "fleets": fleet_names,
         "fleet_items": fleet_objs,
         "submission_types": ["New Feedback", "Repeated"],
         "vehicles_by_fleet": vehicles_by_fleet,
+        "bus_fields": bus_fields,
+        "student_fields": student_fields,
         "questions": questions,
         "question_types": QUESTION_TYPES,
+        "sections": list(VALID_SECTIONS),
     }
 
 
-def get_all_master_questions() -> List[Dict[str, Any]]:
+def get_all_master_questions(section: Optional[str] = None) -> List[Dict[str, Any]]:
     ensure_master_tables_and_seed()
-    rows = db.execute_query(
-        """
-        SELECT id, question_key, question_text, question_type, options, placeholder, is_required, is_active, display_order
-        FROM transport_feedback_master_questions
-        ORDER BY display_order ASC, id ASC;
-        """
-    ) or []
+    if section and section.strip().lower() in VALID_SECTIONS:
+        rows = db.execute_query(
+            """
+            SELECT id, question_key, COALESCE(NULLIF(section, ''), 'feedback') AS section,
+                   question_text, question_type, options, placeholder, is_required, is_active, display_order
+            FROM transport_feedback_master_questions
+            WHERE COALESCE(NULLIF(section, ''), 'feedback') = %s
+            ORDER BY display_order ASC, id ASC;
+            """,
+            (section.strip().lower(),),
+        ) or []
+    else:
+        rows = db.execute_query(
+            """
+            SELECT id, question_key, COALESCE(NULLIF(section, ''), 'feedback') AS section,
+                   question_text, question_type, options, placeholder, is_required, is_active, display_order
+            FROM transport_feedback_master_questions
+            ORDER BY section ASC, display_order ASC, id ASC;
+            """
+        ) or []
     return [
         {
             "id": int(r["id"]),
             "question_key": str(r["question_key"]),
+            "section": str(r.get("section") or "feedback"),
             "question_text": str(r["question_text"]),
             "question_type": str(r["question_type"]),
             "options": _parse_json_list(r.get("options")),
             "placeholder": str(r.get("placeholder") or ""),
             "is_required": bool(r.get("is_required")),
             "is_active": bool(r.get("is_active")),
+            "is_core": str(r["question_key"]) in CORE_LOCKED_KEYS,
             "display_order": int(r.get("display_order") or 0),
         }
         for r in rows
@@ -301,6 +396,7 @@ class BusPayload(BaseModel):
 
 
 class QuestionPayload(BaseModel):
+    section: Optional[str] = None
     question_text: str
     question_type: str = "multiple_choice"
     options: Optional[List[str]] = None
@@ -535,67 +631,91 @@ def sync_buses_from_vehicle_ledger():
 # QUESTIONS BUILDER CRUD (Google Forms Style)
 # ---------------------------------------------------------------------------
 @router.get("/questions")
-def list_master_questions():
-    return {"items": get_all_master_questions(), "question_types": QUESTION_TYPES}
+def list_master_questions(section: Optional[str] = None):
+    return {
+        "items": get_all_master_questions(section=section),
+        "question_types": QUESTION_TYPES,
+        "sections": list(VALID_SECTIONS),
+    }
 
 
 @router.post("/questions")
 def create_master_question(req: QuestionPayload):
     ensure_master_tables_and_seed()
+    sec = str(req.section or "feedback").strip().lower()
+    if sec not in VALID_SECTIONS:
+        raise HTTPException(status_code=400, detail=f"Invalid section. Allowed: {', '.join(VALID_SECTIONS)}")
     q_text = str(req.question_text or "").strip()[:500]
     if not q_text:
-        raise HTTPException(status_code=400, detail="Question text is required")
+        raise HTTPException(status_code=400, detail="Field / Question label is required")
     q_type = str(req.question_type or "multiple_choice").strip().lower()
     if q_type not in QUESTION_TYPES:
-        raise HTTPException(status_code=400, detail=f"Invalid question type. Allowed: {', '.join(QUESTION_TYPES)}")
+        raise HTTPException(status_code=400, detail=f"Invalid field type. Allowed: {', '.join(QUESTION_TYPES)}")
     opts = [o[:160] for o in _parse_json_list(req.options or [])][:40]
     if q_type in ("multiple_choice", "dropdown", "checkboxes") and not opts:
         opts = ["Yes", "Sometimes", "No"] if q_type == "multiple_choice" else ["Option 1", "Option 2"]
 
-    q_key = f"cq_{_slug_key(q_text)}_{uuid.uuid4().hex[:6]}"
+    prefix = "cb" if sec == "bus" else ("cs" if sec == "student" else "cq")
+    q_key = f"{prefix}_{_slug_key(q_text)}_{uuid.uuid4().hex[:6]}"
     ord_val = req.display_order
     if ord_val is None:
-        mx = db.execute_query("SELECT COALESCE(MAX(display_order), 0) AS mx FROM transport_feedback_master_questions;", fetch_all=False)
+        mx = db.execute_query(
+            "SELECT COALESCE(MAX(display_order), 0) AS mx FROM transport_feedback_master_questions WHERE section = %s;",
+            (sec,),
+            fetch_all=False,
+        )
         ord_val = int((mx or {}).get("mx") or 0) + 1
 
     row = db.execute_query(
         """
         INSERT INTO transport_feedback_master_questions
-            (question_key, question_text, question_type, options, placeholder, is_required, is_active, display_order)
-        VALUES (%s, %s, %s, %s::jsonb, %s, %s, %s, %s)
-        RETURNING id, question_key, question_text, question_type, options, placeholder, is_required, is_active, display_order;
+            (question_key, section, question_text, question_type, options, placeholder, is_required, is_active, display_order)
+        VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s)
+        RETURNING id, question_key, section, question_text, question_type, options, placeholder, is_required, is_active, display_order;
         """,
-        (q_key, q_text, q_type, json.dumps(opts), str(req.placeholder or "").strip()[:200], bool(req.is_required), bool(req.is_active if req.is_active is not None else True), int(ord_val)),
+        (q_key, sec, q_text, q_type, json.dumps(opts), str(req.placeholder or "").strip()[:200], bool(req.is_required), bool(req.is_active if req.is_active is not None else True), int(ord_val)),
         fetch_all=False,
     )
     row["options"] = _parse_json_list(row.get("options"))
+    row["is_core"] = False
     return {"status": "success", "item": row}
 
 
 @router.put("/questions/{question_id}")
 def update_master_question(question_id: int, req: QuestionPayload):
     ensure_master_tables_and_seed()
-    existing = db.execute_query("SELECT id, display_order FROM transport_feedback_master_questions WHERE id = %s;", (question_id,), fetch_all=False)
+    existing = db.execute_query(
+        "SELECT id, question_key, COALESCE(NULLIF(section, ''), 'feedback') AS section, display_order FROM transport_feedback_master_questions WHERE id = %s;",
+        (question_id,),
+        fetch_all=False,
+    )
     if not existing:
-        raise HTTPException(status_code=404, detail="Question not found")
+        raise HTTPException(status_code=404, detail="Field / Question not found")
+    q_key = str(existing["question_key"])
+    sec = str(req.section or existing["section"] or "feedback").strip().lower()
+    if sec not in VALID_SECTIONS:
+        raise HTTPException(status_code=400, detail=f"Invalid section. Allowed: {', '.join(VALID_SECTIONS)}")
     q_text = str(req.question_text or "").strip()[:500]
     if not q_text:
-        raise HTTPException(status_code=400, detail="Question text is required")
+        raise HTTPException(status_code=400, detail="Field / Question label is required")
     q_type = str(req.question_type or "multiple_choice").strip().lower()
     if q_type not in QUESTION_TYPES:
-        raise HTTPException(status_code=400, detail=f"Invalid question type. Allowed: {', '.join(QUESTION_TYPES)}")
+        raise HTTPException(status_code=400, detail=f"Invalid field type. Allowed: {', '.join(QUESTION_TYPES)}")
     opts = [o[:160] for o in _parse_json_list(req.options or [])][:40]
-    if q_type in ("multiple_choice", "dropdown", "checkboxes") and not opts:
-        raise HTTPException(status_code=400, detail="Choice questions require at least one option")
+    is_dynamic_sys_dropdown = q_key in ("sys_fleet", "sys_vehicle_no", "sys_boarding_point")
+    if q_type in ("multiple_choice", "dropdown", "checkboxes") and not opts and not is_dynamic_sys_dropdown:
+        raise HTTPException(status_code=400, detail="Choice fields require at least one option")
     ord_val = existing["display_order"] if req.display_order is None else int(req.display_order)
+    is_req = True if q_key in CORE_LOCKED_KEYS else bool(req.is_required)
+    is_act = True if q_key in CORE_LOCKED_KEYS else bool(req.is_active if req.is_active is not None else True)
     db.execute_commit(
         """
         UPDATE transport_feedback_master_questions
-        SET question_text = %s, question_type = %s, options = %s::jsonb, placeholder = %s,
+        SET section = %s, question_text = %s, question_type = %s, options = %s::jsonb, placeholder = %s,
             is_required = %s, is_active = %s, display_order = %s, updated_at = CURRENT_TIMESTAMP
         WHERE id = %s;
         """,
-        (q_text, q_type, json.dumps(opts), str(req.placeholder or "").strip()[:200], bool(req.is_required), bool(req.is_active if req.is_active is not None else True), ord_val, question_id),
+        (sec, q_text, q_type, json.dumps(opts), str(req.placeholder or "").strip()[:200], is_req, is_act, ord_val, question_id),
     )
     return {"status": "success", "id": question_id}
 
@@ -603,9 +723,18 @@ def update_master_question(question_id: int, req: QuestionPayload):
 @router.delete("/questions/{question_id}")
 def delete_master_question(question_id: int):
     ensure_master_tables_and_seed()
-    existing = db.execute_query("SELECT id FROM transport_feedback_master_questions WHERE id = %s;", (question_id,), fetch_all=False)
+    existing = db.execute_query(
+        "SELECT id, question_key FROM transport_feedback_master_questions WHERE id = %s;",
+        (question_id,),
+        fetch_all=False,
+    )
     if not existing:
-        raise HTTPException(status_code=404, detail="Question not found")
+        raise HTTPException(status_code=404, detail="Field / Question not found")
+    if str(existing.get("question_key") or "") in CORE_LOCKED_KEYS:
+        raise HTTPException(
+            status_code=400,
+            detail="This is a core required field used to identify submissions. You can rename its label or edit its placeholder instead of deleting it.",
+        )
     db.execute_commit("DELETE FROM transport_feedback_master_questions WHERE id = %s;", (question_id,))
     return {"status": "success", "id": question_id}
 

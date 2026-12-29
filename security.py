@@ -64,6 +64,8 @@ PUBLIC_API_EXACT: Set[str] = {
     "/api/health",
     "/api/auth/login",
     "/api/auth/logout",
+    "/api/transport/feedback/form-options",
+    "/api/transport/feedback/submit",
 }
 
 PUBLIC_API_PREFIXES: Tuple[str, ...] = (

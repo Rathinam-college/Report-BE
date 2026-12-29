@@ -1275,6 +1275,99 @@ MIGRATION_STEPS = [
         CREATE INDEX IF NOT EXISTS idx_auth_sessions_user_id ON auth_sessions(user_id);
         CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires_at ON auth_sessions(expires_at);
         """
+    ),
+    (
+        "Transport Student Feedback Responses Table",
+        """
+        CREATE TABLE IF NOT EXISTS transport_feedback_responses (
+            id SERIAL PRIMARY KEY,
+            ticket_ref VARCHAR(24) NOT NULL DEFAULT '',
+            fleet VARCHAR(40) NOT NULL DEFAULT 'University',
+            vehicle_no VARCHAR(80) NOT NULL DEFAULT '',
+            route VARCHAR(255) NOT NULL DEFAULT '',
+            boarding_point VARCHAR(160) NOT NULL DEFAULT '',
+            travel_shift VARCHAR(24) NOT NULL DEFAULT 'Both',
+            travel_date DATE DEFAULT NULL,
+            student_name VARCHAR(120) NOT NULL DEFAULT '',
+            department_class VARCHAR(120) NOT NULL DEFAULT '',
+            contact_info VARCHAR(160) NOT NULL DEFAULT '',
+            is_anonymous BOOLEAN NOT NULL DEFAULT FALSE,
+            feedback_type VARCHAR(40) NOT NULL DEFAULT 'Suggestion',
+            issue_tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+            rating_overall SMALLINT NOT NULL CHECK (rating_overall BETWEEN 1 AND 5),
+            rating_punctuality SMALLINT DEFAULT NULL CHECK (rating_punctuality IS NULL OR rating_punctuality BETWEEN 1 AND 5),
+            rating_safety SMALLINT DEFAULT NULL CHECK (rating_safety IS NULL OR rating_safety BETWEEN 1 AND 5),
+            rating_cleanliness SMALLINT DEFAULT NULL CHECK (rating_cleanliness IS NULL OR rating_cleanliness BETWEEN 1 AND 5),
+            rating_comfort SMALLINT DEFAULT NULL CHECK (rating_comfort IS NULL OR rating_comfort BETWEEN 1 AND 5),
+            rating_route SMALLINT DEFAULT NULL CHECK (rating_route IS NULL OR rating_route BETWEEN 1 AND 5),
+            comments TEXT NOT NULL DEFAULT '',
+            status VARCHAR(24) NOT NULL DEFAULT 'New',
+            admin_note TEXT NOT NULL DEFAULT '',
+            reviewed_by VARCHAR(120) NOT NULL DEFAULT '',
+            ip_address VARCHAR(64) NOT NULL DEFAULT '',
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_tfb_created_at ON transport_feedback_responses(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_tfb_fleet ON transport_feedback_responses(fleet);
+        CREATE INDEX IF NOT EXISTS idx_tfb_status ON transport_feedback_responses(status);
+        CREATE INDEX IF NOT EXISTS idx_tfb_type ON transport_feedback_responses(feedback_type);
+        """
+    ),
+    (
+        "Transport Feedback Exact Student Form Columns",
+        """
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS email VARCHAR(160) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS roll_no VARCHAR(80) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS submission_type VARCHAR(24) NOT NULL DEFAULT 'New Feedback';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS q_on_time VARCHAR(24) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS q_safe_driving VARCHAR(24) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS q_polite_staff VARCHAR(24) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS q_sufficient_seats VARCHAR(24) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS q_changes_communicated VARCHAR(24) NOT NULL DEFAULT '';
+        CREATE INDEX IF NOT EXISTS idx_tfb_submission_type ON transport_feedback_responses(submission_type);
+        """
+    ),
+    (
+        "Transport Feedback Master Tables (Fleets, Buses, Routes, Stops, Google-Style Questions)",
+        """
+        CREATE TABLE IF NOT EXISTS transport_feedback_master_fleets (
+            id SERIAL PRIMARY KEY,
+            fleet_name VARCHAR(80) UNIQUE NOT NULL,
+            display_label VARCHAR(120) NOT NULL,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            display_order INT NOT NULL DEFAULT 0,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS transport_feedback_master_buses (
+            id SERIAL PRIMARY KEY,
+            fleet VARCHAR(80) NOT NULL,
+            vehicle_no VARCHAR(80) NOT NULL,
+            route_name VARCHAR(255) NOT NULL DEFAULT '',
+            boarding_points JSONB NOT NULL DEFAULT '[]'::jsonb,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            display_order INT NOT NULL DEFAULT 0,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_tfbm_buses_fleet ON transport_feedback_master_buses(fleet, display_order, id);
+        CREATE TABLE IF NOT EXISTS transport_feedback_master_questions (
+            id SERIAL PRIMARY KEY,
+            question_key VARCHAR(64) UNIQUE NOT NULL,
+            question_text TEXT NOT NULL,
+            question_type VARCHAR(30) NOT NULL DEFAULT 'multiple_choice',
+            options JSONB NOT NULL DEFAULT '[]'::jsonb,
+            placeholder VARCHAR(200) NOT NULL DEFAULT '',
+            is_required BOOLEAN NOT NULL DEFAULT FALSE,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            display_order INT NOT NULL DEFAULT 0,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS custom_answers JSONB NOT NULL DEFAULT '{}'::jsonb;
+        ALTER TABLE transport_feedback_responses ALTER COLUMN rating_overall DROP NOT NULL;
+        """
     )
 ]
 

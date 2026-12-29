@@ -19,6 +19,7 @@ import system_manager
 import formula_engine as fe
 import migrate
 import presentation_service
+import transport_feedback_master
 import security
 
 _docs_enabled = security.is_api_docs_enabled()
@@ -31,6 +32,7 @@ app = FastAPI(
     openapi_url="/openapi.json" if _docs_enabled else None,
 )
 app.include_router(presentation_service.router)
+app.include_router(transport_feedback_master.router)
 
 # Primary media storage directory (all new uploads saved under backend/media/<dept>/...)
 media_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "media")
@@ -10991,8 +10993,6 @@ def get_cctv_camera_status(period_id: Optional[int] = None):
                     off_f, on_b = ir[4], ir[5]
                     days_off = ((on_b - off_f).days) if (off_f and on_b and on_b >= off_f) else None
                     all_incidents.append({
-                        "id": ir[0],
-                        "period_id": ir[1],
                         "period_label": ir[2],
                         "location_name": ir[3],
                         "offline_from": off_f.isoformat() if off_f else "",
@@ -13546,5 +13546,707 @@ def save_food_rca_reports(req: FoodRcaSaveRequest):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# -----------------------------------------------------------------------------
+# TRANSPORT STUDENT FEEDBACK (PUBLIC FORM + PROTECTED RESPONSES DASHBOARD)
+# -----------------------------------------------------------------------------
+_TFB_TABLE_READY = False
+TFB_FLEETS = ["University", "RPS", "KPM"]
+TFB_SUBMISSION_TYPES = ["New Feedback", "Repeated"]
+TFB_TYPES = ["Appreciation", "Suggestion", "Complaint", "Safety Concern"]
+TFB_STATUSES = ["New", "Reviewed", "Resolved"]
+TFB_SHIFTS = ["Morning", "Evening", "Both"]
+TFB_YN_OPTIONS = ["Yes", "Sometimes", "No"]
+TFB_YN_NA_OPTIONS = ["Yes", "Sometimes", "No", "No Changes"]
+TFB_QUESTIONS = [
+    ("q_on_time", "Does the bus arrive and leave on time every day?", TFB_YN_OPTIONS),
+    ("q_safe_driving", "Do you feel safe during travel with proper driving and discipline maintained?", TFB_YN_OPTIONS),
+    ("q_polite_staff", "Are the driver and attender polite and professional in their behaviour?", TFB_YN_OPTIONS),
+    ("q_sufficient_seats", "Do you get sufficient seating space available for all passengers every day?", TFB_YN_OPTIONS),
+    ("q_changes_communicated", "If any route or schedule changes communicated clearly and in advance?", TFB_YN_NA_OPTIONS),
+]
+TFB_ISSUE_TAGS = [
+    "Late Arrival",
+    "Overcrowding",
+    "AC / Cooling",
+    "Cleanliness",
+    "Rash Driving",
+    "Stop Missed",
+    "Breakdowns",
+    "Staff Behavior",
+    "Route Timing",
+    "Other",
+]
+
+
+def _ensure_transport_feedback_table():
+    global _TFB_TABLE_READY
+    if _TFB_TABLE_READY:
+        return
+    db.execute_commit(
+        """
+        CREATE TABLE IF NOT EXISTS transport_feedback_responses (
+            id SERIAL PRIMARY KEY,
+            ticket_ref VARCHAR(24) NOT NULL DEFAULT '',
+            fleet VARCHAR(40) NOT NULL DEFAULT 'University',
+            vehicle_no VARCHAR(80) NOT NULL DEFAULT '',
+            route VARCHAR(255) NOT NULL DEFAULT '',
+            boarding_point VARCHAR(160) NOT NULL DEFAULT '',
+            travel_shift VARCHAR(24) NOT NULL DEFAULT 'Both',
+            travel_date DATE DEFAULT NULL,
+            student_name VARCHAR(120) NOT NULL DEFAULT '',
+            roll_no VARCHAR(80) NOT NULL DEFAULT '',
+            email VARCHAR(160) NOT NULL DEFAULT '',
+            department_class VARCHAR(120) NOT NULL DEFAULT '',
+            contact_info VARCHAR(160) NOT NULL DEFAULT '',
+            is_anonymous BOOLEAN NOT NULL DEFAULT FALSE,
+            submission_type VARCHAR(24) NOT NULL DEFAULT 'New Feedback',
+            feedback_type VARCHAR(40) NOT NULL DEFAULT 'Suggestion',
+            issue_tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+            q_on_time VARCHAR(24) NOT NULL DEFAULT '',
+            q_safe_driving VARCHAR(24) NOT NULL DEFAULT '',
+            q_polite_staff VARCHAR(24) NOT NULL DEFAULT '',
+            q_sufficient_seats VARCHAR(24) NOT NULL DEFAULT '',
+            q_changes_communicated VARCHAR(24) NOT NULL DEFAULT '',
+            rating_overall SMALLINT NOT NULL CHECK (rating_overall BETWEEN 1 AND 5),
+            rating_punctuality SMALLINT DEFAULT NULL CHECK (rating_punctuality IS NULL OR rating_punctuality BETWEEN 1 AND 5),
+            rating_safety SMALLINT DEFAULT NULL CHECK (rating_safety IS NULL OR rating_safety BETWEEN 1 AND 5),
+            rating_cleanliness SMALLINT DEFAULT NULL CHECK (rating_cleanliness IS NULL OR rating_cleanliness BETWEEN 1 AND 5),
+            rating_comfort SMALLINT DEFAULT NULL CHECK (rating_comfort IS NULL OR rating_comfort BETWEEN 1 AND 5),
+            rating_route SMALLINT DEFAULT NULL CHECK (rating_route IS NULL OR rating_route BETWEEN 1 AND 5),
+            comments TEXT NOT NULL DEFAULT '',
+            status VARCHAR(24) NOT NULL DEFAULT 'New',
+            admin_note TEXT NOT NULL DEFAULT '',
+            reviewed_by VARCHAR(120) NOT NULL DEFAULT '',
+            ip_address VARCHAR(64) NOT NULL DEFAULT '',
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS email VARCHAR(160) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS roll_no VARCHAR(80) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS submission_type VARCHAR(24) NOT NULL DEFAULT 'New Feedback';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS q_on_time VARCHAR(24) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS q_safe_driving VARCHAR(24) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS q_polite_staff VARCHAR(24) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS q_sufficient_seats VARCHAR(24) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS q_changes_communicated VARCHAR(24) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS custom_answers JSONB NOT NULL DEFAULT '{}'::jsonb;
+        ALTER TABLE transport_feedback_responses ALTER COLUMN rating_overall DROP NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_tfb_created_at ON transport_feedback_responses(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_tfb_fleet ON transport_feedback_responses(fleet);
+        CREATE INDEX IF NOT EXISTS idx_tfb_status ON transport_feedback_responses(status);
+        CREATE INDEX IF NOT EXISTS idx_tfb_type ON transport_feedback_responses(feedback_type);
+        CREATE INDEX IF NOT EXISTS idx_tfb_submission_type ON transport_feedback_responses(submission_type);
+        """
+    )
+    _TFB_TABLE_READY = True
+
+
+def _tfb_clamp_rating(val: Optional[int], required: bool = False) -> Optional[int]:
+    if val is None or val == "":
+        if required:
+            raise HTTPException(status_code=400, detail="Overall satisfaction rating (1 to 5) is required")
+        return None
+    try:
+        iv = int(val)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Ratings must be integers between 1 and 5")
+    if iv < 1 or iv > 5:
+        raise HTTPException(status_code=400, detail="Ratings must be between 1 and 5")
+    return iv
+
+
+def _tfb_validate_choice(val: Optional[str], allowed: List[str], label: str, required: bool = False) -> str:
+    raw = str(val or "").strip()
+    if not raw:
+        if required:
+            raise HTTPException(status_code=400, detail=f"Please answer: {label}")
+        return ""
+    matched = next((opt for opt in allowed if opt.lower() == raw.lower()), None)
+    if not matched:
+        raise HTTPException(status_code=400, detail=f"Invalid option for: {label}")
+    return matched
+
+
+def _tfb_csv_safe(val: Any) -> str:
+    s = "" if val is None else str(val)
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + s
+    return s
+
+
+class TransportFeedbackSubmitRequest(BaseModel):
+    fleet: str = "University"
+    vehicle_no: Optional[str] = ""
+    route: Optional[str] = ""
+    boarding_point: Optional[str] = ""
+    travel_shift: Optional[str] = "Both"
+    travel_date: Optional[str] = None
+    student_name: Optional[str] = ""
+    roll_no: Optional[str] = ""
+    email: Optional[str] = ""
+    department_class: Optional[str] = ""
+    contact_info: Optional[str] = ""
+    is_anonymous: Optional[bool] = False
+    submission_type: Optional[str] = "New Feedback"
+    feedback_type: Optional[str] = None
+    issue_tags: Optional[List[str]] = None
+    q_on_time: Optional[str] = ""
+    q_safe_driving: Optional[str] = ""
+    q_polite_staff: Optional[str] = ""
+    q_sufficient_seats: Optional[str] = ""
+    q_changes_communicated: Optional[str] = ""
+    rating_overall: Optional[int] = None
+    rating_punctuality: Optional[int] = None
+    rating_safety: Optional[int] = None
+    rating_cleanliness: Optional[int] = None
+    rating_comfort: Optional[int] = None
+    rating_route: Optional[int] = None
+    comments: Optional[str] = ""
+    custom_answers: Optional[Dict[str, Any]] = None
+
+
+class TransportFeedbackUpdateRequest(BaseModel):
+    status: Optional[str] = None
+    admin_note: Optional[str] = None
+
+
+@app.get("/api/transport/feedback/form-options")
+def get_transport_feedback_form_options(request: Request):
+    """Public live configuration from Master tables (fleets, buses, routes, boarding points, questions)."""
+    security.check_sensitive_rate_limit(security.get_client_ip(request), "tfb_options", max_hits=60, window_s=60)
+    try:
+        return transport_feedback_master.get_live_form_options_payload()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/transport/feedback/submit")
+def submit_transport_feedback(req: TransportFeedbackSubmitRequest, request: Request):
+    """Public student feedback submission endpoint (validated dynamically against active master questions)."""
+    ip = security.get_client_ip(request)
+    security.check_sensitive_rate_limit(ip, "tfb_submit", max_hits=10, window_s=60)
+    try:
+        _ensure_transport_feedback_table()
+        live_cfg = transport_feedback_master.get_live_form_options_payload()
+        active_fleets = live_cfg["fleets"] or TFB_FLEETS
+        active_questions = live_cfg["questions"] or []
+
+        fleet_raw = str(req.fleet or active_fleets[0]).strip()
+        fleet_match = next((f for f in active_fleets if f.lower() == fleet_raw.lower()), None)
+        if not fleet_match:
+            raise HTTPException(status_code=400, detail="Invalid BUS Fleet / Institution selected")
+
+        sub_type = _tfb_validate_choice(req.submission_type or "New Feedback", TFB_SUBMISSION_TYPES, "Feedback Type (New / Repeated)", required=True)
+
+        s_name = str(req.student_name or "").strip()[:120]
+        s_roll = str(req.roll_no or "").strip()[:80]
+        s_email = str(req.email or "").strip()[:160]
+        if not s_name:
+            raise HTTPException(status_code=400, detail="Please enter your Name")
+        if not s_roll:
+            raise HTTPException(status_code=400, detail="Please enter your Roll No")
+        if not s_email or "@" not in s_email:
+            raise HTTPException(status_code=400, detail="Please enter a valid Email address")
+
+        # Gather answers from both top-level legacy fields and custom_answers map
+        incoming_answers: Dict[str, Any] = dict(req.custom_answers or {})
+        legacy_map = {
+            "q_on_time": req.q_on_time,
+            "q_safe_driving": req.q_safe_driving,
+            "q_polite_staff": req.q_polite_staff,
+            "q_sufficient_seats": req.q_sufficient_seats,
+            "q_changes_communicated": req.q_changes_communicated,
+            "rating_overall": req.rating_overall,
+            "comments": req.comments,
+        }
+        for k, v in legacy_map.items():
+            if k not in incoming_answers and v is not None and v != "":
+                incoming_answers[k] = v
+
+        cleaned_answers: Dict[str, Any] = {}
+        for q in active_questions:
+            qk = q["question_key"]
+            qtext = q["question_text"]
+            qtype = q["question_type"]
+            qopts = q.get("options") or []
+            qreq = bool(q.get("is_required"))
+            raw_val = incoming_answers.get(qk)
+
+            if qtype == "star_rating":
+                if raw_val is None or raw_val == "" or raw_val == 0:
+                    if qreq:
+                        raise HTTPException(status_code=400, detail=f"Please rate: {qtext}")
+                    continue
+                cleaned_answers[qk] = _tfb_clamp_rating(raw_val, required=qreq)
+            elif qtype == "checkboxes":
+                arr = raw_val if isinstance(raw_val, list) else ([raw_val] if raw_val else [])
+                valid_arr = []
+                for item in arr[:20]:
+                    s_item = str(item or "").strip()
+                    if s_item and (not qopts or s_item in qopts) and s_item not in valid_arr:
+                        valid_arr.append(s_item)
+                if qreq and not valid_arr:
+                    raise HTTPException(status_code=400, detail=f"Please select at least one option for: {qtext}")
+                cleaned_answers[qk] = valid_arr
+            elif qtype in ("multiple_choice", "dropdown"):
+                s_val = str(raw_val or "").strip()
+                if not s_val:
+                    if qreq:
+                        raise HTTPException(status_code=400, detail=f"Please answer: {qtext}")
+                    cleaned_answers[qk] = ""
+                else:
+                    matched = next((o for o in qopts if o.lower() == s_val.lower()), None) if qopts else s_val
+                    if qopts and not matched:
+                        raise HTTPException(status_code=400, detail=f"Invalid option selected for: {qtext}")
+                    cleaned_answers[qk] = str(matched)[:200]
+            else:
+                s_val = str(raw_val or "").strip()[:1500]
+                if qreq and not s_val:
+                    raise HTTPException(status_code=400, detail=f"Please fill: {qtext}")
+                cleaned_answers[qk] = s_val
+
+        # Mirror standard columns for backward compatibility
+        q_on_time = str(cleaned_answers.get("q_on_time") or "")[:24]
+        q_safe_driving = str(cleaned_answers.get("q_safe_driving") or "")[:24]
+        q_polite_staff = str(cleaned_answers.get("q_polite_staff") or "")[:24]
+        q_sufficient_seats = str(cleaned_answers.get("q_sufficient_seats") or "")[:24]
+        q_changes_comm = str(cleaned_answers.get("q_changes_communicated") or "")[:24]
+        comments = str(cleaned_answers.get("comments") if "comments" in cleaned_answers else (req.comments or "")).strip()[:1500]
+        r_overall_raw = cleaned_answers.get("rating_overall")
+        r_overall = int(r_overall_raw) if isinstance(r_overall_raw, (int, float)) and 1 <= int(r_overall_raw) <= 5 else None
+
+        veh_no = str(req.vehicle_no or "").strip()[:80]
+        route_val = str(req.route or "").strip()[:255]
+        boarding = str(req.boarding_point or "").strip()[:160]
+
+        t_date = None
+        if req.travel_date and str(req.travel_date).strip():
+            raw_d = str(req.travel_date).strip()[:10]
+            try:
+                t_date = datetime.strptime(raw_d, "%Y-%m-%d").date()
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Travel date must use YYYY-MM-DD format")
+
+        no_answers = sum(1 for a in (q_on_time, q_safe_driving, q_polite_staff, q_sufficient_seats, q_changes_comm) if a == "No")
+        if q_safe_driving == "No":
+            type_val = "Safety Concern"
+        elif no_answers > 0 or (r_overall is not None and r_overall <= 2):
+            type_val = "Complaint"
+        elif r_overall is not None and r_overall >= 4:
+            type_val = "Appreciation"
+        else:
+            type_val = "Suggestion"
+
+        conn = db.get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO transport_feedback_responses (
+                        fleet, vehicle_no, route, boarding_point, travel_shift, travel_date,
+                        student_name, roll_no, email, department_class, contact_info, is_anonymous,
+                        submission_type, feedback_type, issue_tags,
+                        q_on_time, q_safe_driving, q_polite_staff, q_sufficient_seats, q_changes_communicated,
+                        rating_overall, comments, custom_answers, status, ip_address
+                    )
+                    VALUES (
+                        %s, %s, %s, %s, 'Both', %s,
+                        %s, %s, %s, '', %s, FALSE,
+                        %s, %s, '[]'::jsonb,
+                        %s, %s, %s, %s, %s,
+                        %s, %s, %s::jsonb, 'New', %s
+                    )
+                    RETURNING id;
+                    """,
+                    (
+                        fleet_match, veh_no, route_val, boarding, t_date,
+                        s_name, s_roll, s_email, s_email,
+                        sub_type, type_val,
+                        q_on_time, q_safe_driving, q_polite_staff, q_sufficient_seats, q_changes_comm,
+                        r_overall, comments, json.dumps(cleaned_answers), ip,
+                    ),
+                )
+                new_id = int(cur.fetchone()[0])
+                ticket_ref = f"TFB-{new_id:04d}"
+                cur.execute(
+                    "UPDATE transport_feedback_responses SET ticket_ref = %s WHERE id = %s;",
+                    (ticket_ref, new_id),
+                )
+            conn.commit()
+        finally:
+            db.release_db_connection(conn)
+
+        return {
+            "status": "success",
+            "id": new_id,
+            "ticket_ref": ticket_ref,
+            "submission_type": sub_type,
+            "message": "Thank you! Your transport feedback has been submitted.",
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+def _query_transport_feedback_rows(
+    fleet: Optional[str] = None,
+    submission_type: Optional[str] = None,
+    feedback_type: Optional[str] = None,
+    status: Optional[str] = None,
+    rating_bucket: Optional[str] = None,
+    search: Optional[str] = None,
+) -> Dict[str, Any]:
+    _ensure_transport_feedback_table()
+    master_questions = transport_feedback_master.get_all_master_questions()
+    all_rows = db.execute_query(
+        """
+        SELECT id, ticket_ref, fleet, vehicle_no, route, boarding_point, travel_date,
+               student_name, roll_no, email, submission_type, feedback_type,
+               q_on_time, q_safe_driving, q_polite_staff, q_sufficient_seats, q_changes_communicated,
+               rating_overall, comments, custom_answers, status, admin_note, reviewed_by, created_at, updated_at
+        FROM transport_feedback_responses
+        ORDER BY created_at DESC, id DESC;
+        """
+    ) or []
+
+    def _ser(r: Dict[str, Any]) -> Dict[str, Any]:
+        td = r.get("travel_date")
+        ca = r.get("created_at")
+        ua = r.get("updated_at")
+        c_ans = r.get("custom_answers")
+        if isinstance(c_ans, str):
+            try:
+                c_ans = json.loads(c_ans)
+            except Exception:
+                c_ans = {}
+        if not isinstance(c_ans, dict):
+            c_ans = {}
+        # Ensure built-in keys are mirrored into custom_answers for unified rendering
+        for k in ("q_on_time", "q_safe_driving", "q_polite_staff", "q_sufficient_seats", "q_changes_communicated", "comments"):
+            if k not in c_ans and r.get(k):
+                c_ans[k] = str(r.get(k) or "")
+        if "rating_overall" not in c_ans and r.get("rating_overall") is not None:
+            c_ans["rating_overall"] = int(r["rating_overall"])
+
+        return {
+            "id": int(r["id"]),
+            "ticket_ref": str(r.get("ticket_ref") or f"TFB-{int(r['id']):04d}"),
+            "fleet": str(r.get("fleet") or "University"),
+            "vehicle_no": str(r.get("vehicle_no") or ""),
+            "route": str(r.get("route") or ""),
+            "boarding_point": str(r.get("boarding_point") or ""),
+            "travel_date": td.isoformat() if td else "",
+            "student_name": str(r.get("student_name") or ""),
+            "roll_no": str(r.get("roll_no") or ""),
+            "email": str(r.get("email") or ""),
+            "submission_type": str(r.get("submission_type") or "New Feedback"),
+            "feedback_type": str(r.get("feedback_type") or "Suggestion"),
+            "q_on_time": str(r.get("q_on_time") or ""),
+            "q_safe_driving": str(r.get("q_safe_driving") or ""),
+            "q_polite_staff": str(r.get("q_polite_staff") or ""),
+            "q_sufficient_seats": str(r.get("q_sufficient_seats") or ""),
+            "q_changes_communicated": str(r.get("q_changes_communicated") or ""),
+            "rating_overall": int(r["rating_overall"]) if r.get("rating_overall") is not None else None,
+            "comments": str(r.get("comments") or ""),
+            "custom_answers": c_ans,
+            "status": str(r.get("status") or "New"),
+            "admin_note": str(r.get("admin_note") or ""),
+            "reviewed_by": str(r.get("reviewed_by") or ""),
+            "created_at": ca.isoformat() if ca else "",
+            "updated_at": ua.isoformat() if ua else "",
+        }
+
+    norm_all = [_ser(r) for r in all_rows]
+    overall_vals = [x["rating_overall"] for x in norm_all if x["rating_overall"] is not None]
+    avg_overall = round(sum(overall_vals) / len(overall_vals), 2) if overall_vals else 0.0
+
+    by_rating = {str(i): 0 for i in (5, 4, 3, 2, 1)}
+    by_fleet_map: Dict[str, List[int]] = {}
+    question_stats = []
+    for q in master_questions:
+        if not q.get("is_active", True):
+            continue
+        qkey = q["question_key"]
+        qtype = q["question_type"]
+        qopts = q.get("options") or []
+        if qtype in ("multiple_choice", "dropdown"):
+            counts = {o: 0 for o in qopts}
+            answered = 0
+            for item in norm_all:
+                ans = str(item["custom_answers"].get(qkey) or item.get(qkey) or "").strip()
+                if ans:
+                    counts[ans] = counts.get(ans, 0) + 1
+                    answered += 1
+            question_stats.append({
+                "key": qkey,
+                "label": q["question_text"],
+                "type": qtype,
+                "options": qopts,
+                "answered": answered,
+                "counts": counts,
+                "yes_pct": round((counts.get("Yes", 0) / answered) * 100, 1) if answered else 0.0,
+                "sometimes_pct": round((counts.get("Sometimes", 0) / answered) * 100, 1) if answered else 0.0,
+                "no_pct": round((counts.get("No", 0) / answered) * 100, 1) if answered else 0.0,
+                "na_pct": round((counts.get("No Changes", 0) / answered) * 100, 1) if answered else 0.0,
+            })
+        elif qtype == "star_rating" and qkey != "rating_overall":
+            vals = []
+            for item in norm_all:
+                v = item["custom_answers"].get(qkey)
+                if isinstance(v, (int, float)) and 1 <= int(v) <= 5:
+                    vals.append(int(v))
+            question_stats.append({
+                "key": qkey,
+                "label": q["question_text"],
+                "type": qtype,
+                "answered": len(vals),
+                "avg": round(sum(vals) / len(vals), 2) if vals else 0.0,
+            })
+
+    new_fb_cnt = 0
+    repeated_cnt = 0
+    reviewed_cnt = 0
+    resolved_cnt = 0
+    new_status_cnt = 0
+
+    for item in norm_all:
+        if item["rating_overall"] is not None:
+            rk = str(item["rating_overall"])
+            by_rating[rk] = by_rating.get(rk, 0) + 1
+            by_fleet_map.setdefault(item["fleet"], []).append(item["rating_overall"])
+        else:
+            by_fleet_map.setdefault(item["fleet"], [])
+        if item["submission_type"] == "Repeated":
+            repeated_cnt += 1
+        else:
+            new_fb_cnt += 1
+        if item["status"] == "Reviewed":
+            reviewed_cnt += 1
+        elif item["status"] == "Resolved":
+            resolved_cnt += 1
+        else:
+            new_status_cnt += 1
+
+    # Ensure configured active fleets appear even at 0 responses
+    for fl in transport_feedback_master.get_live_form_options_payload().get("fleets", []):
+        by_fleet_map.setdefault(fl, [])
+
+    by_fleet = [
+        {
+            "fleet": f,
+            "count": sum(1 for x in norm_all if x["fleet"] == f),
+            "avg_rating": round(sum(vals) / len(vals), 2) if vals else 0.0,
+        }
+        for f, vals in by_fleet_map.items()
+    ]
+
+    # Apply view filters
+    filtered = norm_all
+    if fleet and fleet.lower() != "all":
+        fl = fleet.strip().lower()
+        filtered = [x for x in filtered if x["fleet"].lower() == fl]
+    if submission_type and submission_type.lower() != "all":
+        stl_sub = submission_type.strip().lower()
+        filtered = [x for x in filtered if x["submission_type"].lower() == stl_sub]
+    if feedback_type and feedback_type.lower() != "all":
+        ftl = feedback_type.strip().lower()
+        filtered = [x for x in filtered if x["feedback_type"].lower() == ftl]
+    if status and status.lower() != "all":
+        stl = status.strip().lower()
+        filtered = [x for x in filtered if x["status"].lower() == stl]
+    if rating_bucket and rating_bucket.lower() != "all":
+        rb = rating_bucket.strip().lower()
+        if rb == "low":
+            filtered = [x for x in filtered if (x["rating_overall"] or 0) <= 2 and x["rating_overall"] is not None]
+        elif rb == "mid":
+            filtered = [x for x in filtered if x["rating_overall"] == 3]
+        elif rb == "high":
+            filtered = [x for x in filtered if (x["rating_overall"] or 0) >= 4]
+    if search and search.strip():
+        q = search.strip().lower()
+        filtered = [
+            x for x in filtered
+            if q in x["ticket_ref"].lower()
+            or q in x["vehicle_no"].lower()
+            or q in x["route"].lower()
+            or q in x["boarding_point"].lower()
+            or q in x["student_name"].lower()
+            or q in x["roll_no"].lower()
+            or q in x["email"].lower()
+            or q in x["comments"].lower()
+            or q in x["submission_type"].lower()
+            or q in json.dumps(x["custom_answers"]).lower()
+        ]
+
+    summary = {
+        "total": len(norm_all),
+        "filtered_count": len(filtered),
+        "avg_overall": avg_overall,
+        "new_feedback_count": new_fb_cnt,
+        "repeated_count": repeated_cnt,
+        "new_count": new_status_cnt,
+        "reviewed_count": reviewed_cnt,
+        "resolved_count": resolved_cnt,
+        "question_stats": question_stats,
+        "by_rating": by_rating,
+        "by_fleet": by_fleet,
+    }
+    return {"rows": filtered, "summary": summary, "questions": master_questions}
+
+
+@app.get("/api/transport/feedback/responses")
+def list_transport_feedback_responses(
+    fleet: Optional[str] = None,
+    submission_type: Optional[str] = None,
+    feedback_type: Optional[str] = None,
+    status: Optional[str] = None,
+    rating_bucket: Optional[str] = None,
+    search: Optional[str] = None,
+):
+    """Protected endpoint: returns all student transport feedback responses & analytics."""
+    try:
+        return _query_transport_feedback_rows(fleet, submission_type, feedback_type, status, rating_bucket, search)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.patch("/api/transport/feedback/responses/{feedback_id}")
+def update_transport_feedback_response(feedback_id: int, req: TransportFeedbackUpdateRequest, request: Request):
+    """Protected endpoint: update review status and internal action note."""
+    try:
+        _ensure_transport_feedback_table()
+        existing = db.execute_query(
+            "SELECT id, status, admin_note FROM transport_feedback_responses WHERE id = %s;",
+            (feedback_id,),
+            fetch_all=False,
+        )
+        if not existing:
+            raise HTTPException(status_code=404, detail="Feedback response not found")
+
+        new_status = existing["status"]
+        if req.status is not None:
+            st_match = next((s for s in TFB_STATUSES if s.lower() == str(req.status).strip().lower()), None)
+            if not st_match:
+                raise HTTPException(status_code=400, detail="Invalid status. Use New, Reviewed, or Resolved.")
+            new_status = st_match
+
+        new_note = existing["admin_note"] if req.admin_note is None else str(req.admin_note).strip()[:1000]
+        auth_u = getattr(request.state, "auth_user", None) or {}
+        reviewer = str(auth_u.get("full_name") or auth_u.get("username") or "Admin")[:120]
+
+        db.execute_commit(
+            """
+            UPDATE transport_feedback_responses
+            SET status = %s, admin_note = %s, reviewed_by = %s, updated_at = CURRENT_TIMESTAMP
+            WHERE id = %s;
+            """,
+            (new_status, new_note, reviewer, feedback_id),
+        )
+        return {"status": "success", "id": feedback_id, "new_status": new_status, "admin_note": new_note, "reviewed_by": reviewer}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.delete("/api/transport/feedback/responses/{feedback_id}")
+def delete_transport_feedback_response(feedback_id: int):
+    """Protected endpoint: delete a feedback response."""
+    try:
+        _ensure_transport_feedback_table()
+        existing = db.execute_query(
+            "SELECT id FROM transport_feedback_responses WHERE id = %s;",
+            (feedback_id,),
+            fetch_all=False,
+        )
+        if not existing:
+            raise HTTPException(status_code=404, detail="Feedback response not found")
+        db.execute_commit("DELETE FROM transport_feedback_responses WHERE id = %s;", (feedback_id,))
+        return {"status": "success", "id": feedback_id, "message": "Feedback response deleted"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/transport/feedback/export")
+def export_transport_feedback_csv(
+    fleet: Optional[str] = None,
+    submission_type: Optional[str] = None,
+    feedback_type: Optional[str] = None,
+    status: Optional[str] = None,
+    rating_bucket: Optional[str] = None,
+    search: Optional[str] = None,
+):
+    """Protected endpoint: export filtered feedback responses as formula-safe CSV."""
+    import io
+    data = _query_transport_feedback_rows(fleet, submission_type, feedback_type, status, rating_bucket, search)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    master_qs = data.get("questions") or []
+    builtin_keys = {"q_on_time", "q_safe_driving", "q_polite_staff", "q_sufficient_seats", "q_changes_communicated", "rating_overall", "comments"}
+    extra_qs = [q for q in master_qs if q["question_key"] not in builtin_keys]
+
+    writer.writerow(
+        [
+            "Ticket Ref", "Submitted At", "Submission Type (New/Repeated)",
+            "BUS Fleet / Institution", "Bus / Vehicle Number", "Route Name", "Boarding Point / Stop",
+            "Travel Date", "Name", "Roll No", "Email",
+            "Arrive & Leave On Time?", "Safe Driving & Discipline?", "Polite & Professional Staff?",
+            "Sufficient Seating Space?", "Route/Schedule Changes Communicated?",
+            "Overall Satisfaction (1-5)", "Suggestions",
+        ]
+        + [_tfb_csv_safe(q["question_text"]) for q in extra_qs]
+        + ["Status", "Admin Note", "Reviewed By"]
+    )
+    for r in data["rows"]:
+        c_ans = r.get("custom_answers") or {}
+        extra_vals = []
+        for q in extra_qs:
+            v = c_ans.get(q["question_key"], "")
+            if isinstance(v, list):
+                v = "; ".join(str(x) for x in v)
+            extra_vals.append(_tfb_csv_safe(v))
+        writer.writerow(
+            [
+                _tfb_csv_safe(r["ticket_ref"]),
+                _tfb_csv_safe(r["created_at"][:19].replace("T", " ")),
+                _tfb_csv_safe(r["submission_type"]),
+                _tfb_csv_safe(r["fleet"]),
+                _tfb_csv_safe(r["vehicle_no"]),
+                _tfb_csv_safe(r["route"]),
+                _tfb_csv_safe(r["boarding_point"]),
+                _tfb_csv_safe(r["travel_date"]),
+                _tfb_csv_safe(r["student_name"]),
+                _tfb_csv_safe(r["roll_no"]),
+                _tfb_csv_safe(r["email"]),
+                _tfb_csv_safe(r["q_on_time"]),
+                _tfb_csv_safe(r["q_safe_driving"]),
+                _tfb_csv_safe(r["q_polite_staff"]),
+                _tfb_csv_safe(r["q_sufficient_seats"]),
+                _tfb_csv_safe(r["q_changes_communicated"]),
+                r["rating_overall"] if r["rating_overall"] is not None else "",
+                _tfb_csv_safe(r["comments"]),
+            ]
+            + extra_vals
+            + [
+                _tfb_csv_safe(r["status"]),
+                _tfb_csv_safe(r["admin_note"]),
+                _tfb_csv_safe(r["reviewed_by"]),
+            ]
+        )
+    date_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f"attachment; filename=transport_feedback_{date_str}.csv",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
 
 

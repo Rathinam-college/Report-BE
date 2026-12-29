@@ -20,6 +20,7 @@ import formula_engine as fe
 import migrate
 import presentation_service
 import transport_feedback_master
+import transport_feedback_qr
 import security
 
 _docs_enabled = security.is_api_docs_enabled()
@@ -33,6 +34,7 @@ app = FastAPI(
 )
 app.include_router(presentation_service.router)
 app.include_router(transport_feedback_master.router)
+app.include_router(transport_feedback_qr.router)
 
 # Primary media storage directory (all new uploads saved under backend/media/<dept>/...)
 media_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "media")
@@ -14153,9 +14155,15 @@ def update_transport_feedback_response(feedback_id: int, req: TransportFeedbackU
 
 
 @app.delete("/api/transport/feedback/responses/{feedback_id}")
-def delete_transport_feedback_response(feedback_id: int):
-    """Protected endpoint: delete a feedback response."""
+def delete_transport_feedback_response(feedback_id: int, request: Request):
+    """Admin-only endpoint: delete a feedback response."""
     try:
+        auth_u = getattr(request.state, "auth_user", None) or {}
+        if str(auth_u.get("role") or "").strip().lower() != "admin":
+            raise HTTPException(
+                status_code=403,
+                detail="Only administrators can delete feedback responses.",
+            )
         _ensure_transport_feedback_table()
         existing = db.execute_query(
             "SELECT id FROM transport_feedback_responses WHERE id = %s;",

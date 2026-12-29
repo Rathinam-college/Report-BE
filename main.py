@@ -13559,7 +13559,7 @@ _TFB_TABLE_READY = False
 TFB_FLEETS = ["University", "RPS", "KPM"]
 TFB_SUBMISSION_TYPES = ["New Feedback", "Repeated"]
 TFB_TYPES = ["Appreciation", "Suggestion", "Complaint", "Safety Concern"]
-TFB_STATUSES = ["New", "Reviewed", "Resolved"]
+TFB_STATUSES = ["New", "Reviewed", "Completed", "Resolved"]
 TFB_SHIFTS = ["Morning", "Evening", "Both"]
 TFB_YN_OPTIONS = ["Yes", "Sometimes", "No"]
 TFB_YN_NA_OPTIONS = ["Yes", "Sometimes", "No", "No Changes"]
@@ -13643,6 +13643,10 @@ def _ensure_transport_feedback_table():
         ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS vehicle_damage_type VARCHAR(60) NOT NULL DEFAULT '';
         ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS vehicle_damage_remark TEXT NOT NULL DEFAULT '';
         ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS vehicle_damage_image VARCHAR(500) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMP;
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS resolution_email_status VARCHAR(24) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS resolution_email_sent_at TIMESTAMP;
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS resolution_email_error TEXT NOT NULL DEFAULT '';
         ALTER TABLE transport_feedback_responses ALTER COLUMN rating_overall DROP NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_tfb_created_at ON transport_feedback_responses(created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_tfb_fleet ON transport_feedback_responses(fleet);
@@ -14139,6 +14143,9 @@ def _query_transport_feedback_rows(
     status: Optional[str] = None,
     rating_bucket: Optional[str] = None,
     search: Optional[str] = None,
+    month: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
 ) -> Dict[str, Any]:
     _ensure_transport_feedback_table()
     master_questions = transport_feedback_master.get_all_master_questions()
@@ -14150,7 +14157,9 @@ def _query_transport_feedback_rows(
                safe_driving_issue, safe_driving_remark, on_time_issue, on_time_remark,
                vehicle_damage_type, vehicle_damage_remark, vehicle_damage_image,
                rating_overall, comments, custom_answers, status, admin_note, reviewed_by,
-               email_status, email_sent_at, email_error, created_at, updated_at
+               email_status, email_sent_at, email_error,
+               resolved_at, resolution_email_status, resolution_email_sent_at, resolution_email_error,
+               created_at, updated_at
         FROM transport_feedback_responses
         ORDER BY created_at DESC, id DESC;
         """
@@ -14209,11 +14218,31 @@ def _query_transport_feedback_rows(
             "email_status": str(r.get("email_status") or ""),
             "email_sent_at": r.get("email_sent_at").isoformat() if r.get("email_sent_at") else "",
             "email_error": str(r.get("email_error") or ""),
+            "resolved_at": r.get("resolved_at").isoformat() if r.get("resolved_at") else "",
+            "resolution_email_status": str(r.get("resolution_email_status") or ""),
+            "resolution_email_sent_at": r.get("resolution_email_sent_at").isoformat() if r.get("resolution_email_sent_at") else "",
+            "resolution_email_error": str(r.get("resolution_email_error") or ""),
             "created_at": ca.isoformat() if ca else "",
             "updated_at": ua.isoformat() if ua else "",
         }
 
-    norm_all = [_ser(r) for r in all_rows]
+    norm_all_unfiltered = [_ser(r) for r in all_rows]
+    available_months = sorted(
+        {x["created_at"][:7] for x in norm_all_unfiltered if len(x.get("created_at") or "") >= 7},
+        reverse=True,
+    )
+
+    # Apply date & month scope first so KPIs, charts, and exports reflect the selected period
+    norm_all = norm_all_unfiltered
+    if month and month.strip().lower() not in ("all", ""):
+        m_key = month.strip()[:7]
+        norm_all = [x for x in norm_all if (x.get("created_at") or "")[:7] == m_key]
+    if date_from and date_from.strip():
+        df = date_from.strip()[:10]
+        norm_all = [x for x in norm_all if (x.get("created_at") or "")[:10] >= df]
+    if date_to and date_to.strip():
+        dt = date_to.strip()[:10]
+        norm_all = [x for x in norm_all if (x.get("created_at") or "")[:10] <= dt]
     overall_vals = [x["rating_overall"] for x in norm_all if x["rating_overall"] is not None]
     avg_overall = round(sum(overall_vals) / len(overall_vals), 2) if overall_vals else 0.0
 
@@ -14279,7 +14308,7 @@ def _query_transport_feedback_rows(
             new_fb_cnt += 1
         if item["status"] == "Reviewed":
             reviewed_cnt += 1
-        elif item["status"] == "Resolved":
+        elif item["status"] in ("Resolved", "Completed"):
             resolved_cnt += 1
         else:
             new_status_cnt += 1
@@ -14310,7 +14339,10 @@ def _query_transport_feedback_rows(
         filtered = [x for x in filtered if x["feedback_type"].lower() == ftl]
     if status and status.lower() != "all":
         stl = status.strip().lower()
-        filtered = [x for x in filtered if x["status"].lower() == stl]
+        if stl in ("resolved", "completed"):
+            filtered = [x for x in filtered if x["status"].lower() in ("resolved", "completed")]
+        else:
+            filtered = [x for x in filtered if x["status"].lower() == stl]
     if rating_bucket and rating_bucket.lower() != "all":
         rb = rating_bucket.strip().lower()
         if rb == "low":
@@ -14337,6 +14369,7 @@ def _query_transport_feedback_rows(
 
     summary = {
         "total": len(norm_all),
+        "total_all": len(norm_all_unfiltered),
         "filtered_count": len(filtered),
         "avg_overall": avg_overall,
         "new_feedback_count": new_fb_cnt,
@@ -14344,9 +14377,12 @@ def _query_transport_feedback_rows(
         "new_count": new_status_cnt,
         "reviewed_count": reviewed_cnt,
         "resolved_count": resolved_cnt,
+        "damage_count": sum(1 for x in norm_all if (x.get("vehicle_damage_type") and x["vehicle_damage_type"] != "No") or x.get("vehicle_damage_image")),
+        "low_count": sum(1 for x in norm_all if x.get("rating_overall") is not None and x["rating_overall"] <= 2),
         "question_stats": question_stats,
         "by_rating": by_rating,
         "by_fleet": by_fleet,
+        "available_months": available_months,
     }
     return {"rows": filtered, "summary": summary, "questions": master_questions}
 
@@ -14359,21 +14395,35 @@ def list_transport_feedback_responses(
     status: Optional[str] = None,
     rating_bucket: Optional[str] = None,
     search: Optional[str] = None,
+    month: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
 ):
     """Protected endpoint: returns all student transport feedback responses & analytics."""
     try:
-        return _query_transport_feedback_rows(fleet, submission_type, feedback_type, status, rating_bucket, search)
+        return _query_transport_feedback_rows(fleet, submission_type, feedback_type, status, rating_bucket, search, month, date_from, date_to)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.patch("/api/transport/feedback/responses/{feedback_id}")
-def update_transport_feedback_response(feedback_id: int, req: TransportFeedbackUpdateRequest, request: Request):
-    """Protected endpoint: update review status and internal action note."""
+def update_transport_feedback_response(
+    feedback_id: int,
+    req: TransportFeedbackUpdateRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
+):
+    """Protected endpoint: update review status & note; closing as Completed/Resolved requires a remark and emails the student."""
     try:
         _ensure_transport_feedback_table()
         existing = db.execute_query(
-            "SELECT id, status, admin_note FROM transport_feedback_responses WHERE id = %s;",
+            """
+            SELECT id, ticket_ref, fleet, vehicle_no, route, student_name, email,
+                   comments, on_time_issue, safe_driving_issue, vehicle_damage_type,
+                   status, admin_note
+            FROM transport_feedback_responses
+            WHERE id = %s;
+            """,
             (feedback_id,),
             fetch_all=False,
         )
@@ -14382,24 +14432,78 @@ def update_transport_feedback_response(feedback_id: int, req: TransportFeedbackU
 
         new_status = existing["status"]
         if req.status is not None:
-            st_match = next((s for s in TFB_STATUSES if s.lower() == str(req.status).strip().lower()), None)
+            raw_st = str(req.status).strip().lower()
+            st_match = next((s for s in TFB_STATUSES if s.lower() == raw_st), None)
             if not st_match:
-                raise HTTPException(status_code=400, detail="Invalid status. Use New, Reviewed, or Resolved.")
+                raise HTTPException(status_code=400, detail="Invalid status. Use New, Reviewed, Completed, or Resolved.")
             new_status = st_match
 
-        new_note = existing["admin_note"] if req.admin_note is None else str(req.admin_note).strip()[:1000]
+        new_note = str(existing["admin_note"] or "").strip() if req.admin_note is None else str(req.admin_note).strip()[:1000]
+        is_closing = new_status in ("Completed", "Resolved")
+        was_closed = str(existing.get("status") or "") in ("Completed", "Resolved")
+
+        if is_closing and not new_note:
+            raise HTTPException(
+                status_code=400,
+                detail="Please enter a resolution / closing remark before marking this feedback as Completed.",
+            )
+
         auth_u = getattr(request.state, "auth_user", None) or {}
         reviewer = str(auth_u.get("full_name") or auth_u.get("username") or "Admin")[:120]
 
-        db.execute_commit(
-            """
-            UPDATE transport_feedback_responses
-            SET status = %s, admin_note = %s, reviewed_by = %s, updated_at = CURRENT_TIMESTAMP
-            WHERE id = %s;
-            """,
-            (new_status, new_note, reviewer, feedback_id),
-        )
-        return {"status": "success", "id": feedback_id, "new_status": new_status, "admin_note": new_note, "reviewed_by": reviewer}
+        if is_closing:
+            db.execute_commit(
+                """
+                UPDATE transport_feedback_responses
+                SET status = %s, admin_note = %s, reviewed_by = %s,
+                    resolved_at = COALESCE(resolved_at, CURRENT_TIMESTAMP),
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s;
+                """,
+                (new_status, new_note, reviewer, feedback_id),
+            )
+        else:
+            db.execute_commit(
+                """
+                UPDATE transport_feedback_responses
+                SET status = %s, admin_note = %s, reviewed_by = %s, updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s;
+                """,
+                (new_status, new_note, reviewer, feedback_id),
+            )
+
+        email_queued = False
+        if is_closing and (not was_closed or req.admin_note is not None) and existing.get("email"):
+            email_queued = True
+            background_tasks.add_task(
+                transport_feedback_email.send_resolution_email_bg,
+                feedback_id,
+                {
+                    "ticket_ref": str(existing.get("ticket_ref") or f"TFB-{feedback_id:04d}"),
+                    "student_name": str(existing.get("student_name") or "Student"),
+                    "email": str(existing.get("email") or ""),
+                    "fleet": str(existing.get("fleet") or "University"),
+                    "vehicle_no": str(existing.get("vehicle_no") or ""),
+                    "route": str(existing.get("route") or ""),
+                    "status_label": new_status,
+                    "admin_note": new_note,
+                    "reviewed_by": reviewer,
+                    "closed_at": datetime.now().strftime("%d-%m-%Y %I:%M %p"),
+                    "comments": str(existing.get("comments") or ""),
+                    "on_time_issue": str(existing.get("on_time_issue") or ""),
+                    "safe_driving_issue": str(existing.get("safe_driving_issue") or ""),
+                    "vehicle_damage_type": str(existing.get("vehicle_damage_type") or ""),
+                },
+            )
+
+        return {
+            "status": "success",
+            "id": feedback_id,
+            "new_status": new_status,
+            "admin_note": new_note,
+            "reviewed_by": reviewer,
+            "resolution_email_queued": email_queued,
+        }
     except HTTPException:
         raise
     except Exception as e:
@@ -14450,10 +14554,13 @@ def export_transport_feedback_csv(
     status: Optional[str] = None,
     rating_bucket: Optional[str] = None,
     search: Optional[str] = None,
+    month: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
 ):
     """Protected endpoint: export filtered feedback responses as formula-safe CSV."""
     import io
-    data = _query_transport_feedback_rows(fleet, submission_type, feedback_type, status, rating_bucket, search)
+    data = _query_transport_feedback_rows(fleet, submission_type, feedback_type, status, rating_bucket, search, month, date_from, date_to)
     buf = io.StringIO()
     writer = csv.writer(buf)
     master_qs = data.get("questions") or []
@@ -14527,6 +14634,283 @@ def export_transport_feedback_csv(
         media_type="text/csv; charset=utf-8",
         headers={
             "Content-Disposition": f"attachment; filename=transport_feedback_{date_str}.csv",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.get("/api/transport/feedback/export-excel")
+def export_transport_feedback_excel(
+    fleet: Optional[str] = None,
+    submission_type: Optional[str] = None,
+    feedback_type: Optional[str] = None,
+    status: Optional[str] = None,
+    rating_bucket: Optional[str] = None,
+    search: Optional[str] = None,
+    month: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+):
+    """Protected endpoint: full multi-sheet styled Excel (.xlsx) report honoring every active filter."""
+    import io
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+
+    data = _query_transport_feedback_rows(
+        fleet, submission_type, feedback_type, status, rating_bucket, search, month, date_from, date_to
+    )
+    rows = data["rows"]
+    summary = data["summary"]
+    master_qs = data.get("questions") or []
+    builtin_keys = {"q_on_time", "q_safe_driving", "q_polite_staff", "q_sufficient_seats", "q_changes_communicated", "rating_overall", "comments"}
+    extra_qs = [
+        q for q in master_qs
+        if q["question_key"] not in builtin_keys and not str(q.get("question_key") or "").startswith("sys_")
+    ]
+
+    wb = Workbook()
+    navy_fill = PatternFill("solid", fgColor="14245C")
+    gold_fill = PatternFill("solid", fgColor="F5A524")
+    sub_fill = PatternFill("solid", fgColor="EEF2FF")
+    alt_fill = PatternFill("solid", fgColor="F8FAFC")
+    green_fill = PatternFill("solid", fgColor="E4F6EC")
+    amber_fill = PatternFill("solid", fgColor="FEF3C7")
+    blue_fill = PatternFill("solid", fgColor="EAF0FF")
+    rose_fill = PatternFill("solid", fgColor="FDE8E8")
+    thin = Side(border_style="thin", color="CBD5E1")
+    grid_border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    # ---------------- SHEET 1: SUMMARY & FILTERS ----------------
+    ws1 = wb.active
+    ws1.title = "Summary & Report"
+    ws1.merge_cells("A1:F1")
+    ws1["A1"] = "RATHINAM GLOBAL UNIVERSITY — TRANSPORT FEEDBACK FULL REPORT"
+    ws1["A1"].font = Font(bold=True, size=14, color="FFFFFF")
+    ws1["A1"].fill = navy_fill
+    ws1["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws1.row_dimensions[1].height = 30
+
+    ws1.merge_cells("A2:F2")
+    ws1["A2"] = f"Generated on: {datetime.now().strftime('%d-%m-%Y %I:%M %p')}  |  Showing {len(rows)} filtered response(s)"
+    ws1["A2"].font = Font(bold=True, size=10, color="14245C")
+    ws1["A2"].fill = gold_fill
+    ws1["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws1.row_dimensions[2].height = 20
+
+    # Applied Filters
+    ws1["A4"] = "APPLIED FILTERS"
+    ws1["A4"].font = Font(bold=True, size=11, color="14245C")
+    filters_pairs = [
+        ("Month", month if month and month != "all" else "All Months"),
+        ("From Date", date_from or "—"),
+        ("To Date", date_to or "—"),
+        ("Fleet", fleet if fleet and fleet != "all" else "All Fleets"),
+        ("Feedback Type", submission_type if submission_type and submission_type != "all" else "New & Repeated"),
+        ("Status", status if status and status != "all" else "All Status"),
+        ("Rating Bucket", rating_bucket if rating_bucket and rating_bucket != "all" else "All Ratings"),
+        ("Search Keyword", search or "—"),
+    ]
+    r_cur = 5
+    for k, v in filters_pairs:
+        ws1.cell(r_cur, 1, k).font = Font(bold=True, size=10, color="334155")
+        ws1.cell(r_cur, 1).fill = sub_fill
+        ws1.cell(r_cur, 1).border = grid_border
+        ws1.cell(r_cur, 2, _tfb_csv_safe(v)).font = Font(size=10, color="0F172A")
+        ws1.cell(r_cur, 2).border = grid_border
+        r_cur += 1
+
+    # KPI Summary (from filtered rows)
+    ws1["D4"] = "KEY SUMMARY METRICS"
+    ws1["D4"].font = Font(bold=True, size=11, color="14245C")
+    f_ratings = [x["rating_overall"] for x in rows if x.get("rating_overall") is not None]
+    kpi_pairs = [
+        ("Filtered Responses", len(rows)),
+        ("Avg Overall Rating", round(sum(f_ratings) / len(f_ratings), 2) if f_ratings else 0),
+        ("New Status", sum(1 for x in rows if x["status"] == "New")),
+        ("Reviewed", sum(1 for x in rows if x["status"] == "Reviewed")),
+        ("Completed / Closed", sum(1 for x in rows if x["status"] in ("Completed", "Resolved"))),
+        ("Low Ratings (1–2 ★)", sum(1 for x in rows if x.get("rating_overall") is not None and x["rating_overall"] <= 2)),
+        ("Vehicle Damages Reported", sum(1 for x in rows if (x.get("vehicle_damage_type") and x["vehicle_damage_type"] != "No") or x.get("vehicle_damage_image"))),
+        ("Repeated Feedbacks", sum(1 for x in rows if x.get("submission_type") == "Repeated")),
+    ]
+    rk = 5
+    for k, v in kpi_pairs:
+        ws1.cell(rk, 4, k).font = Font(bold=True, size=10, color="334155")
+        ws1.cell(rk, 4).fill = sub_fill
+        ws1.cell(rk, 4).border = grid_border
+        cv = ws1.cell(rk, 5, v)
+        cv.font = Font(bold=True, size=11, color="14245C")
+        cv.alignment = Alignment(horizontal="center")
+        cv.border = grid_border
+        rk += 1
+
+    # Rating Distribution
+    r_dist = 15
+    ws1.cell(r_dist, 1, "RATING DISTRIBUTION").font = Font(bold=True, size=11, color="14245C")
+    for ci, hdr in enumerate(["Rating", "Count", "% Share"], start=1):
+        c = ws1.cell(r_dist + 1, ci, hdr)
+        c.font = Font(bold=True, size=10, color="FFFFFF")
+        c.fill = navy_fill
+        c.alignment = Alignment(horizontal="center")
+        c.border = grid_border
+    total_rated = len(f_ratings)
+    for idx_r, star_n in enumerate([5, 4, 3, 2, 1], start=2):
+        cnt = sum(1 for x in f_ratings if x == star_n)
+        pct = round((cnt / total_rated) * 100, 1) if total_rated else 0.0
+        ws1.cell(r_dist + idx_r, 1, f"{star_n} Star").border = grid_border
+        c2 = ws1.cell(r_dist + idx_r, 2, cnt)
+        c2.alignment = Alignment(horizontal="center"); c2.border = grid_border
+        c3 = ws1.cell(r_dist + idx_r, 3, f"{pct}%")
+        c3.alignment = Alignment(horizontal="center"); c3.border = grid_border
+
+    # Route-wise Summary
+    r_rt = 23
+    ws1.cell(r_rt, 1, "ROUTE-WISE SUMMARY").font = Font(bold=True, size=11, color="14245C")
+    for ci, hdr in enumerate(["Route Name", "Responses", "Avg Rating", "Low (1–2 ★)", "Damages", "Completed"], start=1):
+        c = ws1.cell(r_rt + 1, ci, hdr)
+        c.font = Font(bold=True, size=10, color="FFFFFF")
+        c.fill = navy_fill
+        c.alignment = Alignment(horizontal="center" if ci > 1 else "left")
+        c.border = grid_border
+    route_map: Dict[str, List[Dict[str, Any]]] = {}
+    for x in rows:
+        rk_name = (x.get("route") or x.get("vehicle_no") or "UNSPECIFIED").upper()
+        route_map.setdefault(rk_name, []).append(x)
+    for off, (rname, items) in enumerate(sorted(route_map.items()), start=2):
+        rv = [it["rating_overall"] for it in items if it.get("rating_overall") is not None]
+        vals = [
+            _tfb_csv_safe(rname),
+            len(items),
+            round(sum(rv) / len(rv), 2) if rv else 0,
+            sum(1 for it in items if it.get("rating_overall") is not None and it["rating_overall"] <= 2),
+            sum(1 for it in items if (it.get("vehicle_damage_type") and it["vehicle_damage_type"] != "No") or it.get("vehicle_damage_image")),
+            sum(1 for it in items if it["status"] in ("Completed", "Resolved")),
+        ]
+        for ci, v in enumerate(vals, start=1):
+            c = ws1.cell(r_rt + off, ci, v)
+            c.border = grid_border
+            if off % 2 == 1:
+                c.fill = alt_fill
+            if ci > 1:
+                c.alignment = Alignment(horizontal="center")
+
+    for col_i, w in [(1, 30), (2, 22), (3, 14), (4, 24), (5, 16), (6, 14)]:
+        ws1.column_dimensions[get_column_letter(col_i)].width = w
+
+    # ---------------- SHEET 2: FEEDBACK RESPONSES ----------------
+    ws2 = wb.create_sheet(title="Feedback Responses")
+    headers = (
+        [
+            "Ticket Ref", "Submitted Date & Time", "Type (New/Repeated)",
+            "Fleet", "Bus / Vehicle No", "Route Name", "Boarding Stop",
+            "Travel Date", "Student Name", "Roll No", "Email",
+        ]
+        + [_tfb_csv_safe(q["question_text"]) for q in extra_qs]
+        + [
+            "On Time?", "On-Time Issue", "On-Time Remark",
+            "Safe Driving?", "Safety Issue", "Safety Remark",
+            "Polite Staff?", "Sufficient Seats?", "Route Changes Info?",
+            "Vehicle Damage", "Damage Remark", "Damage Image Attached", "Damage Image Path",
+            "Overall Rating (1-5)", "Suggestions / Comments",
+            "Status", "Resolution / Admin Remark", "Reviewed / Closed By", "Closed On",
+            "Confirmation Email", "Closure Email",
+        ]
+    )
+    for ci, h_txt in enumerate(headers, start=1):
+        c = ws2.cell(1, ci, h_txt)
+        c.font = Font(bold=True, size=10, color="FFFFFF")
+        c.fill = navy_fill
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = grid_border
+    ws2.row_dimensions[1].height = 28
+
+    status_col_idx = headers.index("Status") + 1
+    for r_idx, r in enumerate(rows, start=2):
+        c_ans = r.get("custom_answers") or {}
+        extra_vals = []
+        for q in extra_qs:
+            v = c_ans.get(q["question_key"], "")
+            if isinstance(v, list):
+                v = "; ".join(str(x) for x in v)
+            extra_vals.append(_tfb_csv_safe(v))
+        row_vals = (
+            [
+                _tfb_csv_safe(r["ticket_ref"]),
+                _tfb_csv_safe((r.get("created_at") or "")[:19].replace("T", " ")),
+                _tfb_csv_safe(r.get("submission_type", "")),
+                _tfb_csv_safe(r.get("fleet", "")),
+                _tfb_csv_safe(r.get("vehicle_no", "")),
+                _tfb_csv_safe(r.get("route", "")),
+                _tfb_csv_safe(r.get("boarding_point", "")),
+                _tfb_csv_safe(r.get("travel_date", "")),
+                _tfb_csv_safe(r.get("student_name", "")),
+                _tfb_csv_safe(r.get("roll_no", "")),
+                _tfb_csv_safe(r.get("email", "")),
+            ]
+            + extra_vals
+            + [
+                _tfb_csv_safe(r.get("q_on_time", "")),
+                _tfb_csv_safe(r.get("on_time_issue", "")),
+                _tfb_csv_safe(r.get("on_time_remark", "")),
+                _tfb_csv_safe(r.get("q_safe_driving", "")),
+                _tfb_csv_safe(r.get("safe_driving_issue", "")),
+                _tfb_csv_safe(r.get("safe_driving_remark", "")),
+                _tfb_csv_safe(r.get("q_polite_staff", "")),
+                _tfb_csv_safe(r.get("q_sufficient_seats", "")),
+                _tfb_csv_safe(r.get("q_changes_communicated", "")),
+                _tfb_csv_safe(r.get("vehicle_damage_type", "") or "No"),
+                _tfb_csv_safe(r.get("vehicle_damage_remark", "")),
+                "Yes" if r.get("vehicle_damage_image") else "No",
+                _tfb_csv_safe(r.get("vehicle_damage_image", "")),
+                r["rating_overall"] if r.get("rating_overall") is not None else "",
+                _tfb_csv_safe(r.get("comments", "")),
+                _tfb_csv_safe(r.get("status", "")),
+                _tfb_csv_safe(r.get("admin_note", "")),
+                _tfb_csv_safe(r.get("reviewed_by", "")),
+                _tfb_csv_safe((r.get("resolved_at") or "")[:19].replace("T", " ")),
+                _tfb_csv_safe(r.get("email_status", "")),
+                _tfb_csv_safe(r.get("resolution_email_status", "")),
+            ]
+        )
+        for ci, v in enumerate(row_vals, start=1):
+            c = ws2.cell(r_idx, ci, v)
+            c.border = grid_border
+            c.alignment = Alignment(vertical="top", wrap_text=True)
+            if r_idx % 2 == 1:
+                c.fill = alt_fill
+            if ci == status_col_idx:
+                sv = str(v).lower()
+                c.fill = green_fill if sv in ("completed", "resolved") else (amber_fill if sv == "reviewed" else blue_fill)
+                c.font = Font(bold=True, size=10)
+            if headers[ci - 1] in ("On-Time Issue", "Safety Issue") and v:
+                c.fill = rose_fill
+                c.font = Font(bold=True, size=9.5, color="991B1B")
+
+    for ci, h_txt in enumerate(headers, start=1):
+        hl = str(h_txt)
+        width = 16
+        if any(k in hl for k in ("Remark", "Suggestions", "Email", "Route Name", "Path")):
+            width = 26
+        elif any(k in hl for k in ("Submitted", "Closed On", "Issue", "Damage")):
+            width = 20
+        elif hl in ("Ticket Ref", "Fleet", "Status", "On Time?", "Safe Driving?", "Polite Staff?", "Sufficient Seats?"):
+            width = 13
+        ws2.column_dimensions[get_column_letter(ci)].width = width
+
+    ws2.freeze_panes = "A2"
+    ws2.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{max(2, len(rows) + 1)}"
+
+    out = io.BytesIO()
+    wb.save(out)
+    out.seek(0)
+    tag = (month or date_from or datetime.now().strftime("%Y-%m")).replace("-", "")
+    filename = f"transport_feedback_report_{tag}_{datetime.now().strftime('%H%M%S')}.xlsx"
+    return Response(
+        content=out.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f"attachment; filename={filename}",
             "X-Content-Type-Options": "nosniff",
         },
     )

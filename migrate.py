@@ -1421,6 +1421,15 @@ MIGRATION_STEPS = [
         UPDATE transport_feedback_master_fleets SET is_active = TRUE WHERE LOWER(fleet_name) = 'university';
         UPDATE transport_feedback_master_fleets SET is_active = FALSE WHERE LOWER(fleet_name) IN ('rps', 'kpm');
         """
+    ),
+    (
+        "Transport Feedback Completion / Closure Timestamp & Resolution Email Columns",
+        """
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMP;
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS resolution_email_status VARCHAR(24) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS resolution_email_sent_at TIMESTAMP;
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS resolution_email_error TEXT NOT NULL DEFAULT '';
+        """
     )
 ]
 

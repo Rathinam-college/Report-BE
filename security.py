@@ -77,6 +77,7 @@ PUBLIC_API_PREFIXES: Tuple[str, ...] = (
 ADMIN_ONLY_PREFIXES: Tuple[str, ...] = (
     "/api/users",
     "/api/system/",
+    "/api/transport/feedback/email-settings",
 )
 
 # Routes where GET is allowed for logged-in users, but mutations require role == 'admin'.

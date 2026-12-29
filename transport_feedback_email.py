@@ -80,6 +80,27 @@ def ensure_email_status_columns() -> None:
             return
         db.execute_commit(
             """
+            CREATE TABLE IF NOT EXISTS transport_feedback_email_settings (
+                id INT PRIMARY KEY DEFAULT 1,
+                is_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+                smtp_host VARCHAR(255) NOT NULL DEFAULT 'smtp.gmail.com',
+                smtp_port INT NOT NULL DEFAULT 587,
+                encryption VARCHAR(16) NOT NULL DEFAULT 'tls',
+                smtp_username VARCHAR(255) NOT NULL DEFAULT '',
+                smtp_password TEXT NOT NULL DEFAULT '',
+                from_name VARCHAR(160) NOT NULL DEFAULT 'Rathinam Transport Team',
+                from_email VARCHAR(255) NOT NULL DEFAULT '',
+                reply_to VARCHAR(255) NOT NULL DEFAULT '',
+                cc_emails TEXT NOT NULL DEFAULT '',
+                subject_template VARCHAR(255) NOT NULL DEFAULT 'Feedback Received ({ticket_ref}) - Rathinam Campus Transport',
+                intro_message TEXT NOT NULL DEFAULT 'Thank you for sharing your feedback with Rathinam Group of Institutions. We have received your submission and our transport operations team will review it shortly.',
+                include_form_details BOOLEAN NOT NULL DEFAULT TRUE,
+                updated_by VARCHAR(120) NOT NULL DEFAULT '',
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            ALTER TABLE transport_feedback_email_settings ADD COLUMN IF NOT EXISTS updated_by VARCHAR(120) NOT NULL DEFAULT '';
+            ALTER TABLE transport_feedback_email_settings ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP;
+            INSERT INTO transport_feedback_email_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
             ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS email_status VARCHAR(24) NOT NULL DEFAULT '';
             ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS email_sent_at TIMESTAMP;
             ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS email_error TEXT NOT NULL DEFAULT '';
@@ -472,6 +493,96 @@ def _update_response_email_status(response_id: int, status: str, err: str = "") 
         pass
 
 
+def _load_db_row() -> Optional[Dict[str, Any]]:
+    try:
+        ensure_email_status_columns()
+        return db.execute_query(
+            """
+            SELECT id, is_enabled, smtp_host, smtp_port, encryption,
+                   smtp_username, smtp_password, from_name, from_email,
+                   reply_to, cc_emails, subject_template, intro_message,
+                   include_form_details, updated_by, updated_at
+            FROM transport_feedback_email_settings
+            WHERE id = 1;
+            """,
+            fetch_all=False,
+        )
+    except Exception:
+        return None
+
+
+def _load_effective_settings() -> Dict[str, Any]:
+    """
+    One-time Admin DB configuration takes priority (no SSH / restart needed on live),
+    falling back to backend/.env when DB credentials have not been saved yet.
+    """
+    env_cfg = _load_env_settings()
+    row = _load_db_row()
+    if row:
+        db_user = _clean_header(row.get("smtp_username") or "", 255)
+        db_pass = re.sub(r"\s+", "", str(row.get("smtp_password") or ""))
+        db_from = _clean_header(row.get("from_email") or db_user, 255)
+        if db_user and db_pass:
+            port_val = int(row.get("smtp_port") or 587)
+            enc_val = str(row.get("encryption") or "tls").strip().lower()
+            if enc_val not in ("tls", "ssl", "none"):
+                enc_val = "tls"
+            ua = row.get("updated_at")
+            return {
+                "is_enabled": bool(row.get("is_enabled")),
+                "smtp_host": _clean_header(row.get("smtp_host") or "smtp.gmail.com", 255),
+                "smtp_port": port_val,
+                "encryption": enc_val,
+                "smtp_username": db_user,
+                "smtp_password": db_pass,
+                "from_name": _clean_header(row.get("from_name") or "Rathinam Transport Team", 160),
+                "from_email": db_from,
+                "reply_to": _clean_header(row.get("reply_to") or "", 255),
+                "cc_emails": str(row.get("cc_emails") or "").strip(),
+                "subject_template": _clean_header(
+                    row.get("subject_template") or "Feedback Received ({ticket_ref}) - Rathinam Campus Transport",
+                    255,
+                ),
+                "intro_message": str(
+                    row.get("intro_message")
+                    or "Thank you for sharing your feedback with Rathinam Group of Institutions. We have received your submission and our transport operations team will review it shortly."
+                ).strip(),
+                "include_form_details": bool(row.get("include_form_details", True)),
+                "source": "db",
+                "updated_by": str(row.get("updated_by") or ""),
+                "updated_at": ua.isoformat() if ua else "",
+            }
+
+    env_has_creds = bool(env_cfg["smtp_username"] and env_cfg["smtp_password"] and _is_valid_email(env_cfg["from_email"]))
+    env_cfg["source"] = "env" if env_has_creds else "none"
+    env_cfg["updated_by"] = ""
+    env_cfg["updated_at"] = ""
+    return env_cfg
+
+
+def _mask_settings_response(s: Dict[str, Any]) -> Dict[str, Any]:
+    has_pw = bool(s.get("smtp_password"))
+    return {
+        "is_enabled": bool(s.get("is_enabled")),
+        "configured": bool(s.get("smtp_username") and has_pw and _is_valid_email(s.get("from_email") or "")),
+        "smtp_host": str(s.get("smtp_host") or "smtp.gmail.com"),
+        "smtp_port": int(s.get("smtp_port") or 587),
+        "encryption": str(s.get("encryption") or "tls"),
+        "smtp_username": str(s.get("smtp_username") or ""),
+        "has_password": has_pw,
+        "from_name": str(s.get("from_name") or "Rathinam Transport Team"),
+        "from_email": str(s.get("from_email") or ""),
+        "reply_to": str(s.get("reply_to") or ""),
+        "cc_emails": str(s.get("cc_emails") or ""),
+        "subject_template": str(s.get("subject_template") or "Feedback Received ({ticket_ref}) - Rathinam Campus Transport"),
+        "intro_message": str(s.get("intro_message") or ""),
+        "include_form_details": bool(s.get("include_form_details", True)),
+        "source": str(s.get("source") or "none"),
+        "updated_by": str(s.get("updated_by") or ""),
+        "updated_at": str(s.get("updated_at") or ""),
+    }
+
+
 def send_student_confirmation_email_bg(
     response_id: int,
     submission: Dict[str, Any],
@@ -479,12 +590,12 @@ def send_student_confirmation_email_bg(
 ) -> None:
     """Safe background task executed after student submission DB commit."""
     try:
-        settings = _load_env_settings()
+        settings = _load_effective_settings()
         if not settings.get("is_enabled"):
             _update_response_email_status(response_id, "disabled")
             return
         if not settings.get("smtp_username") or not settings.get("smtp_password"):
-            _update_response_email_status(response_id, "unconfigured", "SMTP_USER/SMTP_PASSWORD not set in .env.")
+            _update_response_email_status(response_id, "unconfigured", "Configure SMTP settings in Admin → Email Settings.")
             return
 
         student_email = str(submission.get("email") or "").strip()
@@ -505,16 +616,144 @@ def send_student_confirmation_email_bg(
 
 
 # ---------------------------------------------------------------------------
-# Minimal Admin-Only Status / Diagnostic Routes (configured via .env, no UI)
+# Admin-Only Email Settings API (One-Time Setup in Admin Page, DB-Persisted)
 # ---------------------------------------------------------------------------
+class EmailSettingsUpdatePayload(BaseModel):
+    is_enabled: bool = True
+    smtp_host: str = "smtp.gmail.com"
+    smtp_port: int = 587
+    encryption: str = "tls"
+    smtp_username: str = ""
+    smtp_password: str = ""  # blank preserves existing saved password
+    from_name: str = "Rathinam Transport Team"
+    from_email: str = ""
+    reply_to: str = ""
+    cc_emails: str = ""
+    subject_template: str = "Feedback Received ({ticket_ref}) - Rathinam Campus Transport"
+    intro_message: str = ""
+    include_form_details: bool = True
+
+
 class TestEmailPayload(BaseModel):
     to_email: str
+
+
+@router.get("")
+def get_email_settings(request: Request):
+    _require_admin(request)
+    return _mask_settings_response(_load_effective_settings())
+
+
+@router.put("")
+def save_email_settings(req: EmailSettingsUpdatePayload, request: Request):
+    admin_u = _require_admin(request)
+    ensure_email_status_columns()
+
+    host = _clean_header(req.smtp_host or "", 255)
+    if not host:
+        raise HTTPException(status_code=400, detail="SMTP Host is required (e.g. smtp.gmail.com).")
+    try:
+        port = int(req.smtp_port)
+    except Exception:
+        raise HTTPException(status_code=400, detail="SMTP Port must be a number (e.g. 587 or 465).")
+    if port < 1 or port > 65535:
+        raise HTTPException(status_code=400, detail="SMTP Port must be between 1 and 65535.")
+    enc = str(req.encryption or "tls").strip().lower()
+    if enc not in ("tls", "ssl", "none"):
+        raise HTTPException(status_code=400, detail="Encryption must be tls, ssl, or none.")
+
+    username = _clean_header(req.smtp_username or "", 255)
+    if username and not _is_valid_email(username):
+        raise HTTPException(status_code=400, detail="SMTP Username should be a valid email address.")
+    from_email = _clean_header(req.from_email or username, 255)
+    if req.is_enabled and not _is_valid_email(from_email):
+        raise HTTPException(status_code=400, detail="Enter a valid From Email / SMTP Username to enable email sending.")
+
+    reply_to = _clean_header(req.reply_to or "", 255)
+    if reply_to and not _is_valid_email(reply_to):
+        raise HTTPException(status_code=400, detail="Reply-To must be a valid email address.")
+
+    raw_cc = str(req.cc_emails or "").strip()
+    clean_cc_list: List[str] = []
+    if raw_cc:
+        for p in re.split(r"[,;\s]+", raw_cc):
+            addr = p.strip()
+            if not addr:
+                continue
+            if not _is_valid_email(addr):
+                raise HTTPException(status_code=400, detail=f"Invalid CC email: {addr}")
+            if addr not in clean_cc_list:
+                clean_cc_list.append(addr)
+
+    existing = _load_db_row() or {}
+    new_pw = re.sub(r"\s+", "", str(req.smtp_password or ""))
+    existing_pw = re.sub(r"\s+", "", str(existing.get("smtp_password") or ""))
+    final_pw = new_pw if new_pw else existing_pw
+
+    if req.is_enabled and (not username or not final_pw):
+        raise HTTPException(
+            status_code=400,
+            detail="Enter both the Gmail/SMTP Username and 16-character App Password to enable confirmation emails.",
+        )
+
+    from_name = _clean_header(req.from_name or "Rathinam Transport Team", 160)
+    subject_tpl = _clean_header(
+        req.subject_template or "Feedback Received ({ticket_ref}) - Rathinam Campus Transport",
+        255,
+    )
+    intro_msg = str(
+        req.intro_message
+        or "Thank you for sharing your feedback with Rathinam Group of Institutions. We have received your submission and our transport operations team will review it shortly."
+    ).strip()[:2000]
+    updated_by = _clean_header(
+        str(admin_u.get("full_name") or admin_u.get("username") or "admin"),
+        120,
+    )
+
+    db.execute_commit(
+        """
+        INSERT INTO transport_feedback_email_settings (
+            id, is_enabled, smtp_host, smtp_port, encryption,
+            smtp_username, smtp_password, from_name, from_email,
+            reply_to, cc_emails, subject_template, intro_message,
+            include_form_details, updated_by, updated_at
+        )
+        VALUES (1, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+        ON CONFLICT (id) DO UPDATE SET
+            is_enabled = EXCLUDED.is_enabled,
+            smtp_host = EXCLUDED.smtp_host,
+            smtp_port = EXCLUDED.smtp_port,
+            encryption = EXCLUDED.encryption,
+            smtp_username = EXCLUDED.smtp_username,
+            smtp_password = EXCLUDED.smtp_password,
+            from_name = EXCLUDED.from_name,
+            from_email = EXCLUDED.from_email,
+            reply_to = EXCLUDED.reply_to,
+            cc_emails = EXCLUDED.cc_emails,
+            subject_template = EXCLUDED.subject_template,
+            intro_message = EXCLUDED.intro_message,
+            include_form_details = EXCLUDED.include_form_details,
+            updated_by = EXCLUDED.updated_by,
+            updated_at = CURRENT_TIMESTAMP;
+        """,
+        (
+            bool(req.is_enabled), host, port, enc,
+            username, final_pw, from_name, from_email,
+            reply_to, ", ".join(clean_cc_list), subject_tpl, intro_msg,
+            bool(req.include_form_details), updated_by,
+        ),
+    )
+    return {
+        "status": "success",
+        "message": "Email settings saved to database. Changes apply immediately!",
+        "settings": _mask_settings_response(_load_effective_settings()),
+    }
 
 
 @router.get("/status")
 def get_email_env_status(request: Request):
     _require_admin(request)
-    s = _load_env_settings()
+    s = _load_effective_settings()
     return {
         "is_enabled": bool(s["is_enabled"]),
         "configured": bool(s["smtp_username"] and s["smtp_password"] and _is_valid_email(s["from_email"])),
@@ -522,7 +761,9 @@ def get_email_env_status(request: Request):
         "smtp_port": s["smtp_port"],
         "encryption": s["encryption"],
         "from_email": s["from_email"],
-        "source": "env",
+        "source": s["source"],
+        "updated_by": s["updated_by"],
+        "updated_at": s["updated_at"],
     }
 
 
@@ -532,9 +773,9 @@ def send_test_email(req: TestEmailPayload, request: Request):
     to_addr = str(req.to_email or "").strip()
     if not _is_valid_email(to_addr):
         raise HTTPException(status_code=400, detail="Please enter a valid recipient email.")
-    cfg = _load_env_settings()
+    cfg = _load_effective_settings()
     if not cfg["smtp_username"] or not cfg["smtp_password"]:
-        raise HTTPException(status_code=400, detail="SMTP_USER and SMTP_PASSWORD are not set in backend/.env.")
+        raise HTTPException(status_code=400, detail="Save your SMTP Username and App Password first.")
 
     sample_submission = {
         "ticket_ref": "TFB-TEST",

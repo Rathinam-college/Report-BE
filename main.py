@@ -13696,18 +13696,18 @@ class TransportFeedbackSubmitRequest(BaseModel):
     submission_type: Optional[str] = "New Feedback"
     feedback_type: Optional[str] = None
     issue_tags: Optional[List[str]] = None
-    q_on_time: Optional[str] = ""
-    q_safe_driving: Optional[str] = ""
-    q_polite_staff: Optional[str] = ""
-    q_sufficient_seats: Optional[str] = ""
-    q_changes_communicated: Optional[str] = ""
-    rating_overall: Optional[int] = None
+    q_on_time: Optional[Any] = ""
+    q_safe_driving: Optional[Any] = ""
+    q_polite_staff: Optional[Any] = ""
+    q_sufficient_seats: Optional[Any] = ""
+    q_changes_communicated: Optional[Any] = ""
+    rating_overall: Optional[Any] = None
     rating_punctuality: Optional[int] = None
     rating_safety: Optional[int] = None
     rating_cleanliness: Optional[int] = None
     rating_comfort: Optional[int] = None
     rating_route: Optional[int] = None
-    comments: Optional[str] = ""
+    comments: Optional[Any] = ""
     custom_answers: Optional[Dict[str, Any]] = None
 
 

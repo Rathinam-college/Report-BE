@@ -95,9 +95,15 @@ def ensure_email_status_columns() -> None:
                 subject_template VARCHAR(255) NOT NULL DEFAULT 'Feedback Received ({ticket_ref}) - Rathinam Campus Transport',
                 intro_message TEXT NOT NULL DEFAULT 'Thank you for sharing your feedback with Rathinam Group of Institutions. We have received your submission and our transport operations team will review it shortly.',
                 include_form_details BOOLEAN NOT NULL DEFAULT TRUE,
+                low_score_alerts_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                low_score_alert_email_1 VARCHAR(255) NOT NULL DEFAULT '',
+                low_score_alert_email_2 VARCHAR(255) NOT NULL DEFAULT '',
                 updated_by VARCHAR(120) NOT NULL DEFAULT '',
                 updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+            ALTER TABLE transport_feedback_email_settings ADD COLUMN IF NOT EXISTS low_score_alerts_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+            ALTER TABLE transport_feedback_email_settings ADD COLUMN IF NOT EXISTS low_score_alert_email_1 VARCHAR(255) NOT NULL DEFAULT '';
+            ALTER TABLE transport_feedback_email_settings ADD COLUMN IF NOT EXISTS low_score_alert_email_2 VARCHAR(255) NOT NULL DEFAULT '';
             ALTER TABLE transport_feedback_email_settings ADD COLUMN IF NOT EXISTS updated_by VARCHAR(120) NOT NULL DEFAULT '';
             ALTER TABLE transport_feedback_email_settings ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP;
             INSERT INTO transport_feedback_email_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
@@ -108,6 +114,9 @@ def ensure_email_status_columns() -> None:
             ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS resolution_email_status VARCHAR(24) NOT NULL DEFAULT '';
             ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS resolution_email_sent_at TIMESTAMP;
             ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS resolution_email_error TEXT NOT NULL DEFAULT '';
+            ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS low_score_alert_status VARCHAR(24) NOT NULL DEFAULT '';
+            ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS low_score_alert_sent_at TIMESTAMP;
+            ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS low_score_alert_error TEXT NOT NULL DEFAULT '';
             """
         )
         _READY = True
@@ -151,6 +160,9 @@ def _load_env_settings() -> Dict[str, Any]:
             or "Thank you for sharing your feedback with Rathinam Group of Institutions. We have received your submission and our transport operations team will review it shortly."
         ).strip(),
         "include_form_details": _bool_env("SMTP_INCLUDE_DETAILS", default=True),
+        "low_score_alerts_enabled": _bool_env("LOW_SCORE_ALERTS_ENABLED", default=True),
+        "low_score_alert_email_1": _clean_header(os.getenv("LOW_SCORE_ALERT_EMAIL_1") or "", 255),
+        "low_score_alert_email_2": _clean_header(os.getenv("LOW_SCORE_ALERT_EMAIL_2") or "", 255),
     }
 
 
@@ -627,7 +639,9 @@ def _load_db_row() -> Optional[Dict[str, Any]]:
             SELECT id, is_enabled, smtp_host, smtp_port, encryption,
                    smtp_username, smtp_password, from_name, from_email,
                    reply_to, cc_emails, subject_template, intro_message,
-                   include_form_details, updated_by, updated_at
+                   include_form_details,
+                   low_score_alerts_enabled, low_score_alert_email_1, low_score_alert_email_2,
+                   updated_by, updated_at
             FROM transport_feedback_email_settings
             WHERE id = 1;
             """,
@@ -674,10 +688,22 @@ def _load_effective_settings() -> Dict[str, Any]:
                     or "Thank you for sharing your feedback with Rathinam Group of Institutions. We have received your submission and our transport operations team will review it shortly."
                 ).strip(),
                 "include_form_details": bool(row.get("include_form_details", True)),
+                "low_score_alerts_enabled": bool(row.get("low_score_alerts_enabled", True)),
+                "low_score_alert_email_1": _clean_header(row.get("low_score_alert_email_1") or "", 255),
+                "low_score_alert_email_2": _clean_header(row.get("low_score_alert_email_2") or "", 255),
                 "source": "db",
                 "updated_by": str(row.get("updated_by") or ""),
                 "updated_at": ua.isoformat() if ua else "",
             }
+
+    if row:
+        env_cfg["low_score_alerts_enabled"] = bool(row.get("low_score_alerts_enabled", True))
+        env_a1 = _clean_header(row.get("low_score_alert_email_1") or "", 255)
+        env_a2 = _clean_header(row.get("low_score_alert_email_2") or "", 255)
+        if env_a1:
+            env_cfg["low_score_alert_email_1"] = env_a1
+        if env_a2:
+            env_cfg["low_score_alert_email_2"] = env_a2
 
     env_has_creds = bool(env_cfg["smtp_username"] and env_cfg["smtp_password"] and _is_valid_email(env_cfg["from_email"]))
     env_cfg["source"] = "env" if env_has_creds else "none"
@@ -703,6 +729,9 @@ def _mask_settings_response(s: Dict[str, Any]) -> Dict[str, Any]:
         "subject_template": str(s.get("subject_template") or "Feedback Received ({ticket_ref}) - Rathinam Campus Transport"),
         "intro_message": str(s.get("intro_message") or ""),
         "include_form_details": bool(s.get("include_form_details", True)),
+        "low_score_alerts_enabled": bool(s.get("low_score_alerts_enabled", True)),
+        "low_score_alert_email_1": str(s.get("low_score_alert_email_1") or ""),
+        "low_score_alert_email_2": str(s.get("low_score_alert_email_2") or ""),
         "source": str(s.get("source") or "none"),
         "updated_by": str(s.get("updated_by") or ""),
         "updated_at": str(s.get("updated_at") or ""),
@@ -924,6 +953,355 @@ def send_resolution_email_bg(response_id: int, record: Dict[str, Any]) -> None:
         _update_resolution_email_status(response_id, "failed", str(ex))
 
 
+def _update_low_score_alert_status(response_id: int, status: str, err: str = "") -> None:
+    try:
+        ensure_email_status_columns()
+        if status == "sent":
+            db.execute_commit(
+                """
+                UPDATE transport_feedback_responses
+                SET low_score_alert_status = 'sent', low_score_alert_sent_at = CURRENT_TIMESTAMP, low_score_alert_error = ''
+                WHERE id = %s;
+                """,
+                (response_id,),
+            )
+        else:
+            db.execute_commit(
+                """
+                UPDATE transport_feedback_responses
+                SET low_score_alert_status = %s, low_score_alert_error = %s
+                WHERE id = %s;
+                """,
+                (status[:24], str(err or "")[:400], response_id),
+            )
+    except Exception:
+        pass
+
+
+def find_low_score_items(
+    submission: Dict[str, Any],
+    questions: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Return all numeric rating items scored <= 2 (1 or 2 stars) on a feedback submission."""
+    ca = submission.get("custom_answers") or {}
+    if not isinstance(ca, dict):
+        ca = {}
+
+    q_map: Dict[str, Dict[str, Any]] = {}
+    for q in (questions or []):
+        qk = str(q.get("question_key") or "").strip()
+        if qk:
+            q_map[qk] = q
+
+    default_labels = {
+        "rating_overall": "Overall Satisfaction",
+        "q_on_time": "Does the bus arrive and leave on time every day?",
+        "q_safe_driving": "Do you feel safe during travel with proper driving and discipline maintained?",
+        "q_polite_staff": "Are the driver and attender Polite and professional in their behaviour?",
+        "q_sufficient_seats": "Do you get sufficient seating space available for all passengers every day?",
+        "q_changes_communicated": "If any route or schedule changes communicated clearly and in advance?",
+    }
+
+    keys_to_check: List[str] = ["rating_overall"]
+    for q in (questions or []):
+        qk = str(q.get("question_key") or "").strip()
+        if qk and qk not in keys_to_check and (
+            q.get("question_type") == "star_rating" or qk in default_labels
+        ):
+            keys_to_check.append(qk)
+    for dk in default_labels:
+        if dk not in keys_to_check:
+            keys_to_check.append(dk)
+
+    low_items: List[Dict[str, Any]] = []
+    seen = set()
+    for qk in keys_to_check:
+        if qk in seen:
+            continue
+        raw = ca.get(qk)
+        if raw is None or raw == "":
+            raw = submission.get(qk)
+        if raw is None or raw == "" or isinstance(raw, (bool, list, dict)):
+            continue
+        s_raw = str(raw).strip()
+        if not re.match(r"^[1-5](\.0+)?$", s_raw):
+            continue
+        score = int(float(s_raw))
+        if 1 <= score <= 2:
+            seen.add(qk)
+            lbl = str((q_map.get(qk) or {}).get("question_text") or default_labels.get(qk) or qk)
+            low_items.append({"key": qk, "label": lbl, "score": score})
+    return low_items
+
+
+def send_low_score_alert_email_bg(
+    response_id: int,
+    submission: Dict[str, Any],
+    questions: List[Dict[str, Any]],
+) -> None:
+    """Send urgent alert email to up to 2 configured admin emails whenever any feedback score is <= 2."""
+    try:
+        low_items = find_low_score_items(submission, questions)
+        if not low_items:
+            return
+
+        settings = _load_effective_settings()
+        if not settings.get("is_enabled") or not settings.get("low_score_alerts_enabled", True):
+            _update_low_score_alert_status(response_id, "disabled")
+            return
+        if not settings.get("smtp_username") or not settings.get("smtp_password"):
+            _update_low_score_alert_status(response_id, "unconfigured", "Configure SMTP settings in Admin → Email Settings.")
+            return
+
+        recipients: List[str] = []
+        for raw_addr in (
+            settings.get("low_score_alert_email_1"),
+            settings.get("low_score_alert_email_2"),
+        ):
+            addr = str(raw_addr or "").strip()
+            if _is_valid_email(addr) and addr.lower() not in [r.lower() for r in recipients]:
+                recipients.append(addr)
+
+        if not recipients:
+            _update_low_score_alert_status(response_id, "skipped", "No low-score alert recipient emails configured.")
+            return
+
+        ticket_ref = str(submission.get("ticket_ref") or f"TFB-{response_id:04d}")
+        sub_type = str(submission.get("submission_type") or "New Feedback")
+        student_name = str(submission.get("student_name") or "Student")
+        roll_no = str(submission.get("roll_no") or "—")
+        student_email = str(submission.get("email") or "—")
+        fleet = str(submission.get("fleet") or "University")
+        vehicle_no = str(submission.get("vehicle_no") or "—")
+        route = str(submission.get("route") or "—")
+        boarding_point = str(submission.get("boarding_point") or "—")
+        travel_date = str(submission.get("travel_date") or "—")
+        submitted_at = str(submission.get("submitted_at") or datetime.now().strftime("%d-%m-%Y %I:%M %p"))
+        comments = str(submission.get("comments") or "").strip()
+        ca = submission.get("custom_answers") or {}
+        if not isinstance(ca, dict):
+            ca = {}
+
+        on_time_issue = str(submission.get("on_time_issue") or "").strip()
+        on_time_remark = str(submission.get("on_time_remark") or "").strip()
+        safe_driving_issue = str(submission.get("safe_driving_issue") or "").strip()
+        safe_driving_remark = str(submission.get("safe_driving_remark") or "").strip()
+        seats_remark = str(ca.get("seats_remark") or "").strip()
+        changes_remark = str(ca.get("changes_remark") or "").strip()
+        overall_rating_remark = str(ca.get("overall_rating_remark") or "").strip()
+        damage_type = str(submission.get("vehicle_damage_type") or "").strip()
+        damage_remark = str(submission.get("vehicle_damage_remark") or "").strip()
+        damage_image_ref = str(submission.get("vehicle_damage_image") or "").strip()
+        has_damage_photo = bool(damage_type and damage_type != "No" and damage_image_ref)
+        extra_fields = [
+            ef for ef in (submission.get("extra_fields") or [])
+            if isinstance(ef, dict) and ef.get("label") and ef.get("value") not in (None, "")
+        ]
+        min_score = min(item["score"] for item in low_items)
+        from_name = str(settings.get("from_name") or "Rathinam Transport Team")
+
+        subject = _clean_header(
+            f"[LOW SCORE ALERT {min_score}/5] {ticket_ref} · {route} - Rathinam Transport Feedback",
+            240,
+        )
+
+        text_lines = [
+            "URGENT: LOW-SCORE TRANSPORT FEEDBACK ALERT (SCORE <= 2/5)",
+            "=" * 60,
+            f"Ticket Ref   : {ticket_ref} ({sub_type})",
+            f"Submitted On : {submitted_at}",
+            f"Lowest Score : {min_score} / 5",
+            "",
+            "--- LOW-SCORED ITEM(S) ---",
+        ]
+        for li in low_items:
+            text_lines.append(f"- {li['label']}: {li['score']} / 5")
+        text_lines += [
+            "",
+            "--- STUDENT & ROUTE DETAILS ---",
+            f"Student Name : {student_name}",
+            f"Roll No      : {roll_no}",
+            f"Email        : {student_email}",
+            f"Fleet        : {fleet}",
+            f"Bus / Vehicle: {vehicle_no}",
+            f"Route        : {route}",
+            f"Boarding Stop: {boarding_point}",
+            f"Travel Date  : {travel_date}",
+        ]
+        for ef in extra_fields:
+            text_lines.append(f"{ef['label']:<13}: {ef['value']}")
+        if on_time_issue or on_time_remark:
+            text_lines += ["", f"On-Time Issue : {on_time_issue or '—'}"]
+            if on_time_remark:
+                text_lines.append(f"On-Time Remark: {on_time_remark}")
+        if safe_driving_issue or safe_driving_remark:
+            text_lines += ["", f"Safety Issue  : {safe_driving_issue or '—'}"]
+            if safe_driving_remark:
+                text_lines.append(f"Safety Remark : {safe_driving_remark}")
+        if seats_remark:
+            text_lines += [f"Seats Reason  : {seats_remark}"]
+        if changes_remark:
+            text_lines += [f"Route Info Rsn: {changes_remark}"]
+        if overall_rating_remark:
+            text_lines += [f"Rating Reason : {overall_rating_remark}"]
+        if damage_type and damage_type != "No":
+            text_lines += [f"Vehicle Damage: {damage_type}"]
+            if damage_remark:
+                text_lines.append(f"Damage Remark : {damage_remark}")
+            if has_damage_photo:
+                text_lines.append("Damage Photo  : Attached to this email")
+        if comments:
+            text_lines += ["", f"Suggestions   : {comments}"]
+        text_lines += [
+            "",
+            "Please review and take action in the Transport Feedback Dashboard.",
+            f"- {from_name}",
+        ]
+        plain_body = "\n".join(text_lines)
+
+        e = html.escape
+        low_lis_html = "".join(
+            f"""
+            <tr>
+              <td style="padding:8px 12px;border-bottom:1px solid #fecaca;color:#7f1d1d;font-size:13px;font-weight:700;">{e(li['label'])}</td>
+              <td style="padding:8px 12px;border-bottom:1px solid #fecaca;text-align:right;white-space:nowrap;">
+                <span style="display:inline-block;padding:2px 10px;border-radius:999px;background:#dc2626;color:#ffffff;font-weight:800;font-size:12px;">{li['score']} / 5</span>
+              </td>
+            </tr>
+            """
+            for li in low_items
+        )
+
+        meta_rows = [
+            ("Ticket Ref", f"{ticket_ref} ({sub_type})"),
+            ("Submitted On", submitted_at),
+            ("Student Name", student_name),
+            ("Roll No", roll_no),
+            ("Student Email", student_email),
+            ("Fleet / Bus", f"{fleet} · {vehicle_no}"),
+            ("Route Name", route),
+            ("Boarding Stop", boarding_point),
+            ("Travel Date", travel_date),
+        ]
+        for ef in extra_fields:
+            meta_rows.append((str(ef["label"]), str(ef["value"])))
+        meta_trs = "".join(
+            f"""
+            <tr>
+              <td style="padding:7px 12px;border-bottom:1px solid #eef2f7;color:#64748b;font-size:12.5px;font-weight:600;width:36%;">{e(lbl)}</td>
+              <td style="padding:7px 12px;border-bottom:1px solid #eef2f7;color:#0f172a;font-size:12.5px;font-weight:700;">{e(str(val))}</td>
+            </tr>
+            """
+            for lbl, val in meta_rows
+        )
+
+        remark_cards = ""
+        if on_time_issue or on_time_remark:
+            remark_cards += f"""
+            <div style="margin-top:11px;padding:11px 14px;background:#fffbeb;border:1px solid #fcd34d;border-left:4px solid #d97706;border-radius:8px;">
+              <div style="font-size:11px;font-weight:800;color:#92400e;text-transform:uppercase;margin-bottom:3px;">On-Time Issue: {e(on_time_issue or 'Reported')}</div>
+              <div style="font-size:13px;color:#0f172a;white-space:pre-wrap;">{e(on_time_remark or 'No additional remark provided.')}</div>
+            </div>"""
+        if safe_driving_issue or safe_driving_remark:
+            remark_cards += f"""
+            <div style="margin-top:11px;padding:11px 14px;background:#fef2f2;border:1px solid #fca5a5;border-left:4px solid #dc2626;border-radius:8px;">
+              <div style="font-size:11px;font-weight:800;color:#991b1b;text-transform:uppercase;margin-bottom:3px;">Safety / Driving Issue: {e(safe_driving_issue or 'Reported')}</div>
+              <div style="font-size:13px;color:#0f172a;white-space:pre-wrap;">{e(safe_driving_remark or 'No additional remark provided.')}</div>
+            </div>"""
+        if seats_remark:
+            remark_cards += f"""
+            <div style="margin-top:11px;padding:11px 14px;background:#fffbeb;border:1px solid #fcd34d;border-left:4px solid #d97706;border-radius:8px;">
+              <div style="font-size:11px;font-weight:800;color:#92400e;text-transform:uppercase;margin-bottom:3px;">Seating Space Reason</div>
+              <div style="font-size:13px;color:#0f172a;white-space:pre-wrap;">{e(seats_remark)}</div>
+            </div>"""
+        if changes_remark:
+            remark_cards += f"""
+            <div style="margin-top:11px;padding:11px 14px;background:#eef2ff;border:1px solid #a5b4fc;border-left:4px solid #4f46e5;border-radius:8px;">
+              <div style="font-size:11px;font-weight:800;color:#3730a3;text-transform:uppercase;margin-bottom:3px;">Route / Schedule Change Reason</div>
+              <div style="font-size:13px;color:#0f172a;white-space:pre-wrap;">{e(changes_remark)}</div>
+            </div>"""
+        if overall_rating_remark:
+            remark_cards += f"""
+            <div style="margin-top:11px;padding:11px 14px;background:#fef2f2;border:1px solid #fca5a5;border-left:4px solid #dc2626;border-radius:8px;">
+              <div style="font-size:11px;font-weight:800;color:#991b1b;text-transform:uppercase;margin-bottom:3px;">Overall Rating Reason</div>
+              <div style="font-size:13px;color:#0f172a;white-space:pre-wrap;">{e(overall_rating_remark)}</div>
+            </div>"""
+        if damage_type and damage_type != "No":
+            photo_html = (
+                '<div style="margin-top:9px;"><img src="cid:damage_photo" alt="Vehicle Damage Photo" style="max-width:100%;max-height:300px;border-radius:8px;border:1px solid #fdba74;display:block;" /></div>'
+                if has_damage_photo else ""
+            )
+            remark_cards += f"""
+            <div style="margin-top:11px;padding:11px 14px;background:#fff7ed;border:1px solid #fdba74;border-left:4px solid #ea580c;border-radius:8px;">
+              <div style="font-size:11px;font-weight:800;color:#9a3412;text-transform:uppercase;margin-bottom:3px;">Vehicle Damage Inside / Outside: {e(damage_type)}</div>
+              <div style="font-size:13px;color:#0f172a;white-space:pre-wrap;">{e(damage_remark or 'No remark provided.')}</div>
+              {photo_html}
+            </div>"""
+        if comments:
+            remark_cards += f"""
+            <div style="margin-top:11px;padding:11px 14px;background:#f8fafc;border:1px solid #cbd5e1;border-left:4px solid #14245c;border-radius:8px;">
+              <div style="font-size:11px;font-weight:800;color:#14245c;text-transform:uppercase;margin-bottom:3px;">Student Suggestions</div>
+              <div style="font-size:13px;color:#0f172a;white-space:pre-wrap;">{e(comments)}</div>
+            </div>"""
+
+        html_body = f"""<!DOCTYPE html>
+<html>
+  <body style="margin:0;padding:24px 12px;background:#f8fafc;font-family:'Segoe UI',Arial,sans-serif;color:#0f172a;">
+    <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="max-width:620px;margin:0 auto;background:#ffffff;border-radius:16px;overflow:hidden;border:1px solid #fecaca;">
+      <tr>
+        <td style="background:#991b1b;padding:20px 26px;border-bottom:4px solid #f59e0b;">
+          <div style="font-size:11px;font-weight:800;letter-spacing:0.08em;text-transform:uppercase;color:#fde68a;">Urgent Action Required · Rathinam Transport</div>
+          <div style="font-size:21px;font-weight:800;color:#ffffff;margin-top:4px;">Low-Score Feedback Alert ({min_score}/5)</div>
+          <div style="font-size:12.5px;color:#fee2e2;margin-top:3px;">Ticket {e(ticket_ref)} · {e(route)} · {e(student_name)}</div>
+        </td>
+      </tr>
+      <tr>
+        <td style="padding:22px 26px;">
+          <div style="font-size:11px;font-weight:800;color:#991b1b;text-transform:uppercase;letter-spacing:0.06em;margin-bottom:6px;">Questions Scored 2 or Below</div>
+          <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="background:#fef2f2;border:1px solid #fca5a5;border-radius:10px;border-collapse:separate;overflow:hidden;">
+            {low_lis_html}
+          </table>
+
+          {remark_cards}
+
+          <div style="margin-top:18px;font-size:11px;font-weight:800;color:#14245c;text-transform:uppercase;letter-spacing:0.06em;margin-bottom:6px;">Student &amp; Route Details</div>
+          <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="border:1px solid #e2e8f0;border-radius:10px;border-collapse:separate;overflow:hidden;">
+            {meta_trs}
+          </table>
+
+          <p style="margin:20px 0 0 0;font-size:12.5px;color:#475569;line-height:1.5;">
+            Please inspect and close this feedback ticket with an action remark in the <strong>Transport Feedback Dashboard</strong>.<br>
+            <strong style="color:#14245c;">{e(from_name)}</strong>
+          </p>
+        </td>
+      </tr>
+      <tr>
+        <td style="background:#fef2f2;border-top:1px solid #fecaca;padding:12px 26px;text-align:center;font-size:11px;color:#991b1b;">
+          Automated low-score escalation alert sent to configured Transport Admin recipients.
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>"""
+
+        inline_img = None
+        if has_damage_photo:
+            inline_img = _resolve_damage_image_bytes(damage_image_ref)
+
+        _send_via_smtp(
+            settings,
+            recipients[0],
+            subject,
+            plain_body,
+            html_body,
+            cc_list=recipients[1:],
+            inline_image=inline_img,
+        )
+        _update_low_score_alert_status(response_id, "sent")
+    except Exception as ex:
+        _update_low_score_alert_status(response_id, "failed", str(ex))
+
+
 # ---------------------------------------------------------------------------
 # Admin-Only Email Settings API (One-Time Setup in Admin Page, DB-Persisted)
 # ---------------------------------------------------------------------------
@@ -941,6 +1319,9 @@ class EmailSettingsUpdatePayload(BaseModel):
     subject_template: str = "Feedback Received ({ticket_ref}) - Rathinam Campus Transport"
     intro_message: str = ""
     include_form_details: bool = True
+    low_score_alerts_enabled: bool = True
+    low_score_alert_email_1: str = ""
+    low_score_alert_email_2: str = ""
 
 
 class TestEmailPayload(BaseModel):
@@ -981,6 +1362,13 @@ def save_email_settings(req: EmailSettingsUpdatePayload, request: Request):
     reply_to = _clean_header(req.reply_to or "", 255)
     if reply_to and not _is_valid_email(reply_to):
         raise HTTPException(status_code=400, detail="Reply-To must be a valid email address.")
+
+    alert_email_1 = _clean_header(req.low_score_alert_email_1 or "", 255)
+    if alert_email_1 and not _is_valid_email(alert_email_1):
+        raise HTTPException(status_code=400, detail=f"Invalid Low-Score Alert Email 1: {alert_email_1}")
+    alert_email_2 = _clean_header(req.low_score_alert_email_2 or "", 255)
+    if alert_email_2 and not _is_valid_email(alert_email_2):
+        raise HTTPException(status_code=400, detail=f"Invalid Low-Score Alert Email 2: {alert_email_2}")
 
     raw_cc = str(req.cc_emails or "").strip()
     clean_cc_list: List[str] = []
@@ -1025,9 +1413,11 @@ def save_email_settings(req: EmailSettingsUpdatePayload, request: Request):
             id, is_enabled, smtp_host, smtp_port, encryption,
             smtp_username, smtp_password, from_name, from_email,
             reply_to, cc_emails, subject_template, intro_message,
-            include_form_details, updated_by, updated_at
+            include_form_details,
+            low_score_alerts_enabled, low_score_alert_email_1, low_score_alert_email_2,
+            updated_by, updated_at
         )
-        VALUES (1, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+        VALUES (1, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
         ON CONFLICT (id) DO UPDATE SET
             is_enabled = EXCLUDED.is_enabled,
             smtp_host = EXCLUDED.smtp_host,
@@ -1042,6 +1432,9 @@ def save_email_settings(req: EmailSettingsUpdatePayload, request: Request):
             subject_template = EXCLUDED.subject_template,
             intro_message = EXCLUDED.intro_message,
             include_form_details = EXCLUDED.include_form_details,
+            low_score_alerts_enabled = EXCLUDED.low_score_alerts_enabled,
+            low_score_alert_email_1 = EXCLUDED.low_score_alert_email_1,
+            low_score_alert_email_2 = EXCLUDED.low_score_alert_email_2,
             updated_by = EXCLUDED.updated_by,
             updated_at = CURRENT_TIMESTAMP;
         """,
@@ -1049,7 +1442,9 @@ def save_email_settings(req: EmailSettingsUpdatePayload, request: Request):
             bool(req.is_enabled), host, port, enc,
             username, final_pw, from_name, from_email,
             reply_to, ", ".join(clean_cc_list), subject_tpl, intro_msg,
-            bool(req.include_form_details), updated_by,
+            bool(req.include_form_details),
+            bool(req.low_score_alerts_enabled), alert_email_1, alert_email_2,
+            updated_by,
         ),
     )
     return {

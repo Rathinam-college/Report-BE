@@ -1430,6 +1430,102 @@ MIGRATION_STEPS = [
         ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS resolution_email_sent_at TIMESTAMP;
         ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS resolution_email_error TEXT NOT NULL DEFAULT '';
         """
+    ),
+    (
+        "Transport Feedback Low-Score Alert Emails (Score <= 2) & Delivery Status Columns",
+        """
+        ALTER TABLE transport_feedback_email_settings ADD COLUMN IF NOT EXISTS low_score_alerts_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+        ALTER TABLE transport_feedback_email_settings ADD COLUMN IF NOT EXISTS low_score_alert_email_1 VARCHAR(255) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_email_settings ADD COLUMN IF NOT EXISTS low_score_alert_email_2 VARCHAR(255) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS low_score_alert_status VARCHAR(24) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS low_score_alert_sent_at TIMESTAMP;
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS low_score_alert_error TEXT NOT NULL DEFAULT '';
+        """
+    ),
+    (
+        "RBAC Role Defaults Seed for Staff Role",
+        """
+        INSERT INTO role_page_permissions (role, page_id, can_access) VALUES
+            ('staff', 'dashboard', TRUE),
+            ('staff', 'data_entry', TRUE),
+            ('staff', 'master_data', FALSE),
+            ('staff', 'settings', FALSE)
+        ON CONFLICT (role, page_id) DO NOTHING;
+        """
+    ),
+    (
+        "Hostel Feedback Tables (Boys & Girls 10-Point Rating Forms)",
+        """
+        CREATE TABLE IF NOT EXISTS hostel_feedback_blocks (
+            id SERIAL PRIMARY KEY,
+            category VARCHAR(16) NOT NULL,
+            block_name VARCHAR(120) NOT NULL,
+            display_order INT NOT NULL DEFAULT 1,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (category, block_name)
+        );
+        CREATE TABLE IF NOT EXISTS hostel_feedback_responses (
+            id SERIAL PRIMARY KEY,
+            ticket_ref VARCHAR(32) NOT NULL DEFAULT '',
+            hostel_category VARCHAR(16) NOT NULL DEFAULT 'Boys',
+            hostel_name VARCHAR(120) NOT NULL DEFAULT '',
+            room_no VARCHAR(60) NOT NULL DEFAULT '',
+            student_name VARCHAR(120) NOT NULL DEFAULT '',
+            roll_no VARCHAR(80) NOT NULL DEFAULT '',
+            email VARCHAR(255) NOT NULL DEFAULT '',
+            mobile_no VARCHAR(40) NOT NULL DEFAULT '',
+            submission_type VARCHAR(40) NOT NULL DEFAULT 'New Feedback',
+            feedback_type VARCHAR(40) NOT NULL DEFAULT 'Suggestion',
+            q_cleaning SMALLINT,
+            q_assets SMALLINT,
+            q_electrical SMALLINT,
+            q_water_supply SMALLINT,
+            q_drinking_water SMALLINT,
+            q_safety SMALLINT,
+            q_staff_behaviour SMALLINT,
+            q_space_basics SMALLINT,
+            q_maintenance SMALLINT,
+            rating_overall SMALLINT,
+            low_score_remarks JSONB NOT NULL DEFAULT '{}'::jsonb,
+            comments TEXT NOT NULL DEFAULT '',
+            status VARCHAR(24) NOT NULL DEFAULT 'New',
+            admin_note TEXT NOT NULL DEFAULT '',
+            reviewed_by VARCHAR(120) NOT NULL DEFAULT '',
+            resolved_at TIMESTAMP,
+            ip_address VARCHAR(64) NOT NULL DEFAULT '',
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_hfb_created_at ON hostel_feedback_responses(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_hfb_category ON hostel_feedback_responses(hostel_category);
+        CREATE INDEX IF NOT EXISTS idx_hfb_status ON hostel_feedback_responses(status);
+        INSERT INTO hostel_feedback_blocks (category, block_name, display_order, is_active) VALUES
+            ('Boys', 'Kings 1', 1, TRUE),
+            ('Boys', 'Kings 2', 2, TRUE),
+            ('Boys', 'Kings 3', 3, TRUE),
+            ('Boys', 'Kings 4', 4, TRUE),
+            ('Boys', 'Westend', 5, TRUE),
+            ('Girls', 'Divas 1', 1, TRUE),
+            ('Girls', 'Divas 2', 2, TRUE),
+            ('Girls', 'Divas 2 Extension', 3, TRUE)
+        ON CONFLICT (category, block_name) DO NOTHING;
+        """
+    ),
+    (
+        "Feedback QR Poster Contact / Helpline Settings Table",
+        """
+        CREATE TABLE IF NOT EXISTS feedback_qr_settings (
+            qr_key VARCHAR(40) PRIMARY KEY,
+            contact_number VARCHAR(60) NOT NULL DEFAULT '',
+            updated_by VARCHAR(120) NOT NULL DEFAULT '',
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        INSERT INTO feedback_qr_settings (qr_key, contact_number) VALUES
+            ('transport', ''),
+            ('hostel', '')
+        ON CONFLICT (qr_key) DO NOTHING;
+        """
     )
 ]
 

@@ -211,123 +211,16 @@ def render_bus_sticker_png(
     vehicle_no: str = "",
     route_name: str = "",
 ) -> bytes:
-    """Renders a 300-DPI print-ready 1200x1540 px (approx 4x5.1 in) bus sticker."""
-    W, H = 1200, 1540
-    img = Image.new("RGBA", (W, H), WHITE)
-    draw = ImageDraw.Draw(img)
-
-    # Subtle outer cut-guide border & white bleed margin
-    pad = 26
-    card_x0, card_y0, card_x1, card_y1 = pad, pad, W - pad, H - pad
-    draw.rounded_rectangle([card_x0, card_y0, card_x1, card_y1], radius=48, fill=WHITE, outline=NAVY, width=10)
-
-    # Clipped Header (deep navy rounded top)
-    hdr_h = 335
-    hdr_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    hd = ImageDraw.Draw(hdr_layer)
-    hd.rounded_rectangle([card_x0 + 5, card_y0 + 5, card_x1 - 5, card_y0 + hdr_h], radius=42, fill=NAVY)
-    hd.rectangle([card_x0 + 5, card_y0 + 180, card_x1 - 5, card_y0 + hdr_h], fill=NAVY)
-    img.alpha_composite(hdr_layer)
-
-    # Amber accent stripe directly under header
-    draw.rectangle([card_x0 + 5, card_y0 + hdr_h, card_x1 - 5, card_y0 + hdr_h + 18], fill=AMBER)
-
-    # Header Logo in crisp white rounded square
-    logo = _load_logo(130)
-    logo_box_w = 158
-    logo_box_x = (W - logo_box_w) // 2
-    logo_box_y = card_y0 + 36
-    draw.rounded_rectangle([logo_box_x, logo_box_y, logo_box_x + logo_box_w, logo_box_y + 132], radius=24, fill=WHITE)
-    if logo:
-        lx = logo_box_x + (logo_box_w - logo.width) // 2
-        ly = logo_box_y + (132 - logo.height) // 2
-        img.alpha_composite(logo, (lx, ly))
-
-    f_org = _load_font(30, bold=True)
-    f_title = _load_font(56, bold=True)
-    f_sub_hdr = _load_font(26, bold=False)
-
-    _draw_centered_text(draw, card_y0 + 184, "RATHINAM GROUP OF INSTITUTIONS", f_org, AMBER, W)
-    _draw_centered_text(draw, card_y0 + 226, "TRANSPORT FEEDBACK", f_title, WHITE, W)
-    _draw_centered_text(draw, card_y0 + 292, "Campus Bus Operations  •  Student Voice", f_sub_hdr, (219, 234, 254), W)
-
-    is_bus_specific = bool((vehicle_no or "").strip())
-
-    # Call-to-action pill + headline
-    f_pill = _load_font(25, bold=True)
-    f_scan = _load_font(44, bold=True)
-    f_prompt = _load_font(26, bold=False)
-
-    pill_y = card_y0 + hdr_h + (44 if is_bus_specific else 58)
-    pill_w, pill_h = 460, 52
-    px0 = (W - pill_w) // 2
-    draw.rounded_rectangle([px0, pill_y, px0 + pill_w, pill_y + pill_h], radius=26, fill=AMBER_LIGHT, outline=AMBER, width=3)
-    _draw_centered_text(draw, pill_y + 11, "POINT PHONE CAMERA HERE", f_pill, (138, 74, 0), W)
-
-    _draw_centered_text(draw, pill_y + 72, "Scan to Share Feedback", f_scan, NAVY, W)
-    _draw_centered_text(draw, pill_y + 130, "On-time  •  Safe Driving  •  Staff Behaviour  •  Seating", f_prompt, SLATE, W)
-
-    # QR Frame with stylish corner scan brackets
-    if is_bus_specific:
-        qr_size = 560
-        qr_pad = 28
-        frame_size = qr_size + qr_pad * 2
-        fx0 = (W - frame_size) // 2
-        fy0 = pill_y + 190
-    else:
-        qr_size = 690
-        qr_pad = 32
-        frame_size = qr_size + qr_pad * 2
-        fx0 = (W - frame_size) // 2
-        fy0 = pill_y + 216
-    fx1 = fx0 + frame_size
-    fy1 = fy0 + frame_size
-
-    draw.rounded_rectangle([fx0, fy0, fx1, fy1], radius=34, fill=WHITE, outline=BORDER, width=5)
-
-    # Amber corner scan brackets outside QR
-    bl = 58
-    bw = 10
-    o = 10
-    draw.line([(fx0 - o, fy0 - o + bl), (fx0 - o, fy0 - o), (fx0 - o + bl, fy0 - o)], fill=AMBER, width=bw)
-    draw.line([(fx1 + o - bl, fy0 - o), (fx1 + o, fy0 - o), (fx1 + o, fy0 - o + bl)], fill=AMBER, width=bw)
-    draw.line([(fx0 - o, fy1 + o - bl), (fx0 - o, fy1 + o), (fx0 - o + bl, fy1 + o)], fill=AMBER, width=bw)
-    draw.line([(fx1 + o - bl, fy1 + o), (fx1 + o, fy1 + o), (fx1 + o, fy1 + o - bl)], fill=AMBER, width=bw)
-
-    qr_img = _make_qr_image(url, qr_size)
-    img.alpha_composite(qr_img, (fx0 + qr_pad, fy0 + qr_pad))
-
-    # Show Bus/Fleet/Route badge ONLY for per-bus stickers (removed universal box & footer bar)
-    if is_bus_specific:
-        info_y0 = fy1 + 38
-        info_h = 198
-        ix0, ix1 = card_x0 + 68, card_x1 - 68
-        draw.rounded_rectangle([ix0, info_y0, ix1, info_y0 + info_h], radius=26, fill=BLUE_SOFT, outline=(191, 219, 254), width=3)
-
-        f_lbl = _load_font(22, bold=True)
-        f_bus = _load_font(54, bold=True)
-        f_route = _load_font(27, bold=True)
-        f_tag = _load_font(23, bold=True)
-
-        badge_text = (fleet_label or "Campus Bus").upper()
-        _draw_centered_text(draw, info_y0 + 18, badge_text, f_lbl, (47, 75, 184), W)
-        _draw_centered_text(draw, info_y0 + 48, vehicle_no.strip().upper(), f_bus, NAVY, W)
-
-        if (route_name or "").strip():
-            lines = _wrap_text(draw, f"Route: {route_name.strip()}", f_route, (ix1 - ix0) - 48, max_lines=2)
-            ly = info_y0 + 120
-            for ln in lines:
-                _draw_centered_text(draw, ly, ln, f_route, SLATE, W)
-                ly += 34
-        else:
-            _draw_centered_text(draw, info_y0 + 128, "Auto-selects this bus when scanned", f_tag, GREEN_TXT, W)
-
-    # Re-stroke outer rounded border on top so header corners sit seamlessly flush
-    draw.rounded_rectangle([card_x0, card_y0, card_x1, card_y1], radius=48, outline=NAVY, width=10)
-
-    out = io.BytesIO()
-    img.convert("RGB").save(out, format="PNG", dpi=(300, 300), optimize=True)
-    return out.getvalue()
+    """Delegates to the unified campus-poster QR generator (official RGU poster design)."""
+    import feedback_qr
+    contact_badge = feedback_qr.format_contact_badge(feedback_qr.get_saved_contact("transport"))
+    return feedback_qr.render_feedback_poster_png(
+        url=url,
+        title="TRANSPORT FEEDBACK",
+        subtitle="Scan to Share Feedback",
+        badge_text=contact_badge,
+        badge_sub="",
+    )
 
 
 @router.get("/svg")
@@ -354,41 +247,22 @@ def get_qr_svg(url: str = Query(..., description="Full feedback form URL")):
     )
 
 
+PERMANENT_TRANSPORT_BASE = "https://rguedu.in/Report"
+
+
 @router.get("/sticker.png")
 def download_sticker_png(
-    base_url: str = Query("https://rguedu.in/Report"),
-    mode: str = Query("universal"),
-    fleet: str = Query(""),
-    fleet_label: str = Query(""),
-    bus: str = Query(""),
-    route: str = Query(""),
     inline: bool = Query(False),
 ):
-    is_bus = mode.lower() == "bus" and bool((bus or "").strip())
-    url = _build_feedback_url(base_url, fleet=fleet if is_bus else "", bus=bus if is_bus else "")
-    label = (fleet_label or fleet or "Campus Bus").strip()
-    if label == "University":
-        label = "University Fleet"
-    elif label in ("RPS", "KPM"):
-        label = f"{label} Branch"
-
-    png_bytes = render_bus_sticker_png(
-        url=url,
-        fleet_label=label if is_bus else "",
-        vehicle_no=bus if is_bus else "",
-        route_name=route if is_bus else "",
-    )
-    fname = (
-        f"bus_sticker_{_safe_filename(fleet)}_{_safe_filename(bus)}.png"
-        if is_bus
-        else "bus_sticker_universal_all_buses.png"
-    )
+    """Locked to the ONE permanent Universal Transport QR link so printed bus stickers never break."""
+    url = _build_feedback_url(PERMANENT_TRANSPORT_BASE)
+    png_bytes = render_bus_sticker_png(url=url)
     disp = "inline" if inline else "attachment"
     return Response(
         content=png_bytes,
         media_type="image/png",
         headers={
-            "Content-Disposition": f'{disp}; filename="{fname}"',
+            "Content-Disposition": f'{disp}; filename="bus_sticker_universal_permanent.png"',
             "Cache-Control": "no-store",
         },
     )
@@ -396,64 +270,16 @@ def download_sticker_png(
 
 @router.get("/all-buses.pdf")
 def download_all_buses_pdf(
-    base_url: str = Query("https://rguedu.in/Report"),
-    fleet: str = Query("all"),
-    mode: str = Query("bus"),
     layout: str = Query("4up"),
 ):
-    transport_feedback_master.ensure_master_tables_and_seed()
-    clean_base = _sanitize_base_url(base_url)
-
-    fleet_labels_rows = db.execute_query(
-        "SELECT fleet_name, display_label FROM transport_feedback_master_fleets;"
-    ) or []
-    fleet_label_map = {
-        str(r["fleet_name"]): str(r.get("display_label") or r["fleet_name"])
-        for r in fleet_labels_rows
-    }
-
-    stickers: List[Dict[str, str]] = []
-    if mode.lower() == "universal":
-        url = _build_feedback_url(clean_base)
-        count = 4 if layout == "4up" else (2 if layout == "2up" else 1)
-        for _ in range(count):
-            stickers.append({"url": url, "fleet_label": "", "vehicle_no": "", "route_name": ""})
-        filename = f"rathinam_transport_universal_qr_{layout}.pdf"
-    else:
-        if fleet and fleet.lower() != "all":
-            bus_rows = db.execute_query(
-                """
-                SELECT fleet, vehicle_no, route_name
-                FROM transport_feedback_master_buses
-                WHERE is_active = TRUE AND LOWER(fleet) = LOWER(%s)
-                ORDER BY display_order ASC, id ASC;
-                """,
-                (fleet.strip(),),
-            ) or []
-        else:
-            bus_rows = db.execute_query(
-                """
-                SELECT fleet, vehicle_no, route_name
-                FROM transport_feedback_master_buses
-                WHERE is_active = TRUE
-                ORDER BY fleet ASC, display_order ASC, id ASC;
-                """
-            ) or []
-
-        if not bus_rows:
-            raise HTTPException(status_code=404, detail="No active buses found for the selected fleet.")
-
-        for b in bus_rows:
-            fl = str(b.get("fleet") or "").strip()
-            vno = str(b.get("vehicle_no") or "").strip()
-            rt = str(b.get("route_name") or "").strip()
-            stickers.append({
-                "url": _build_feedback_url(clean_base, fleet=fl, bus=vno),
-                "fleet_label": fleet_label_map.get(fl, fl),
-                "vehicle_no": vno,
-                "route_name": rt,
-            })
-        filename = f"rathinam_bus_qr_stickers_{_safe_filename(fleet)}_{layout}.pdf"
+    """Generates A4 sheets of the ONE permanent Universal Transport QR sticker (no per-bus QRs)."""
+    url = _build_feedback_url(PERMANENT_TRANSPORT_BASE)
+    count = 4 if layout == "4up" else (2 if layout == "2up" else 1)
+    stickers: List[Dict[str, str]] = [
+        {"url": url, "fleet_label": "", "vehicle_no": "", "route_name": ""}
+        for _ in range(count)
+    ]
+    filename = f"rathinam_transport_universal_permanent_{layout}.pdf"
 
     # A4 portrait (595.28 x 841.89 pt)
     page_w, page_h = A4

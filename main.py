@@ -22,6 +22,8 @@ import presentation_service
 import transport_feedback_master
 import transport_feedback_qr
 import transport_feedback_email
+import hostel_feedback
+import feedback_qr
 import security
 
 _docs_enabled = security.is_api_docs_enabled()
@@ -37,6 +39,8 @@ app.include_router(presentation_service.router)
 app.include_router(transport_feedback_master.router)
 app.include_router(transport_feedback_qr.router)
 app.include_router(transport_feedback_email.router)
+app.include_router(hostel_feedback.router)
+app.include_router(feedback_qr.router)
 
 # Primary media storage directory (all new uploads saved under backend/media/<dept>/...)
 media_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "media")
@@ -13647,6 +13651,9 @@ def _ensure_transport_feedback_table():
         ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS resolution_email_status VARCHAR(24) NOT NULL DEFAULT '';
         ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS resolution_email_sent_at TIMESTAMP;
         ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS resolution_email_error TEXT NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS low_score_alert_status VARCHAR(24) NOT NULL DEFAULT '';
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS low_score_alert_sent_at TIMESTAMP;
+        ALTER TABLE transport_feedback_responses ADD COLUMN IF NOT EXISTS low_score_alert_error TEXT NOT NULL DEFAULT '';
         ALTER TABLE transport_feedback_responses ALTER COLUMN rating_overall DROP NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_tfb_created_at ON transport_feedback_responses(created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_tfb_fleet ON transport_feedback_responses(fleet);
@@ -14115,34 +14122,44 @@ def submit_transport_feedback(req: TransportFeedbackSubmitRequest, request: Requ
                     "value": ", ".join(str(x) for x in eval_raw) if isinstance(eval_raw, list) else str(eval_raw),
                 })
 
+        email_submission_payload = {
+            "ticket_ref": ticket_ref,
+            "submission_type": sub_type,
+            "student_name": s_name,
+            "roll_no": s_roll,
+            "email": s_email,
+            "fleet": fleet_match,
+            "vehicle_no": veh_no,
+            "route": route_val,
+            "boarding_point": boarding,
+            "travel_date": t_date.isoformat() if t_date else "",
+            "submitted_at": datetime.now().strftime("%d-%m-%Y %I:%M %p"),
+            "safe_driving_issue": safe_issue,
+            "safe_driving_remark": safe_remark,
+            "on_time_issue": on_time_issue,
+            "on_time_remark": on_time_remark,
+            "vehicle_damage_type": dmg_type,
+            "vehicle_damage_remark": dmg_remark,
+            "vehicle_damage_image": dmg_image,
+            "rating_overall": r_overall,
+            "extra_fields": extra_email_fields,
+            "comments": comments,
+            "custom_answers": cleaned_answers,
+        }
+
         background_tasks.add_task(
             transport_feedback_email.send_student_confirmation_email_bg,
             new_id,
-            {
-                "ticket_ref": ticket_ref,
-                "submission_type": sub_type,
-                "student_name": s_name,
-                "roll_no": s_roll,
-                "email": s_email,
-                "fleet": fleet_match,
-                "vehicle_no": veh_no,
-                "route": route_val,
-                "boarding_point": boarding,
-                "travel_date": t_date.isoformat() if t_date else "",
-                "submitted_at": datetime.now().strftime("%d-%m-%Y %I:%M %p"),
-                "safe_driving_issue": safe_issue,
-                "safe_driving_remark": safe_remark,
-                "on_time_issue": on_time_issue,
-                "on_time_remark": on_time_remark,
-                "vehicle_damage_type": dmg_type,
-                "vehicle_damage_remark": dmg_remark,
-                "vehicle_damage_image": dmg_image,
-                "extra_fields": extra_email_fields,
-                "comments": comments,
-                "custom_answers": cleaned_answers,
-            },
+            email_submission_payload,
             active_questions,
         )
+        if transport_feedback_email.find_low_score_items(email_submission_payload, active_questions):
+            background_tasks.add_task(
+                transport_feedback_email.send_low_score_alert_email_bg,
+                new_id,
+                email_submission_payload,
+                active_questions,
+            )
 
         return {
             "status": "success",
@@ -14180,6 +14197,7 @@ def _query_transport_feedback_rows(
                rating_overall, comments, custom_answers, status, admin_note, reviewed_by,
                email_status, email_sent_at, email_error,
                resolved_at, resolution_email_status, resolution_email_sent_at, resolution_email_error,
+               low_score_alert_status, low_score_alert_sent_at, low_score_alert_error,
                created_at, updated_at
         FROM transport_feedback_responses
         ORDER BY created_at DESC, id DESC;
@@ -14243,6 +14261,9 @@ def _query_transport_feedback_rows(
             "resolution_email_status": str(r.get("resolution_email_status") or ""),
             "resolution_email_sent_at": r.get("resolution_email_sent_at").isoformat() if r.get("resolution_email_sent_at") else "",
             "resolution_email_error": str(r.get("resolution_email_error") or ""),
+            "low_score_alert_status": str(r.get("low_score_alert_status") or ""),
+            "low_score_alert_sent_at": r.get("low_score_alert_sent_at").isoformat() if r.get("low_score_alert_sent_at") else "",
+            "low_score_alert_error": str(r.get("low_score_alert_error") or ""),
             "created_at": ca.isoformat() if ca else "",
             "updated_at": ua.isoformat() if ua else "",
         }

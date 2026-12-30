@@ -352,8 +352,6 @@ def submit_hostel_feedback(req: HostelFeedbackSubmitPayload, request: Request):
 
     return {
         "status": "success",
-        "id": new_id,
-        "ticket_ref": ticket_ref,
         "hostel_category": cat,
         "hostel_name": hostel_name,
         "rating_overall": overall,

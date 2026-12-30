@@ -14163,8 +14163,6 @@ def submit_transport_feedback(req: TransportFeedbackSubmitRequest, request: Requ
 
         return {
             "status": "success",
-            "id": new_id,
-            "ticket_ref": ticket_ref,
             "submission_type": sub_type,
             "message": "Thank you! Your transport feedback has been submitted.",
         }

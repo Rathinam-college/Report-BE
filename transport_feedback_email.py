@@ -217,10 +217,13 @@ def _build_confirmation_email(
         "route": route,
         "type": sub_type,
     }
-    subject = _render_template(
-        settings.get("subject_template") or "Feedback Received ({ticket_ref}) - Rathinam Campus Transport",
-        ctx,
+    raw_tpl = str(
+        settings.get("subject_template") or "Feedback Received - Rathinam Campus Transport"
     )
+    # Hide internal ticket_ref counter (e.g. TFB-0014) from public student emails
+    raw_tpl = re.sub(r"\s*\(\s*\{ticket_ref\}\s*\)", "", raw_tpl)
+    raw_tpl = re.sub(r"\s*\{ticket_ref\}\s*", " ", raw_tpl)
+    subject = _render_template(raw_tpl.strip() or "Feedback Received - Rathinam Campus Transport", ctx)
     intro_msg = str(
         settings.get("intro_message")
         or "Thank you for sharing your feedback with Rathinam Group of Institutions. We have received your submission and our transport operations team will review it shortly."
@@ -249,7 +252,6 @@ def _build_confirmation_email(
         "",
         intro_msg,
         "",
-        f"Reference ID : {ticket_ref}",
         f"Remark Type  : {sub_type}",
         f"Submitted On : {submitted_at}",
     ]
@@ -467,8 +469,8 @@ def _build_confirmation_email(
           <table width="100%" cellpadding="0" cellspacing="0" style="margin-bottom:18px;background:#fef1e4;border:1px solid #f5be89;border-radius:10px;">
             <tr>
               <td style="padding:12px 16px;">
-                <div style="font-size:11px;font-weight:800;color:#9a4408;text-transform:uppercase;letter-spacing:0.05em;">Feedback Reference</div>
-                <div style="font-size:20px;font-weight:900;color:#74236c;margin-top:2px;">{e(ticket_ref)}</div>
+                <div style="font-size:11px;font-weight:800;color:#9a4408;text-transform:uppercase;letter-spacing:0.05em;">Submission Status</div>
+                <div style="font-size:18px;font-weight:900;color:#0f6b3a;margin-top:2px;">Received ✓</div>
               </td>
               <td style="padding:12px 16px;text-align:right;vertical-align:middle;">
                 <span style="display:inline-block;padding:4px 11px;border-radius:999px;background:#74236c;color:#f9be7a;font-size:11.5px;font-weight:800;">{e(sub_type)}</span>
@@ -836,17 +838,16 @@ def send_resolution_email_sync(response_id: int, record: Dict[str, Any]) -> Dict
         dmg_type = str(record.get("vehicle_damage_type") or "").strip()
         from_name = str(settings.get("from_name") or "Rathinam Transport Team")
 
-        subject = _clean_header(f"Feedback Completed ({ticket_ref}) - Action Taken Update | Rathinam Transport", 240)
+        subject = _clean_header("Feedback Completed - Action Taken Update | Rathinam Transport", 240)
 
         text_lines = [
             "RATHINAM GROUP OF INSTITUTIONS — TRANSPORT FEEDBACK CLOSED",
             "=" * 60,
             f"Hello {student_name},",
             "",
-            f"Your transport feedback ({ticket_ref}) has been reviewed and marked as {status_label}.",
+            f"Your transport feedback has been reviewed and marked as {status_label}.",
             "",
             f"Status         : {status_label}",
-            f"Reference ID   : {ticket_ref}",
             f"Route / Fleet  : {route} ({fleet})",
             f"Bus / Vehicle  : {vehicle_no}",
             f"Closed By      : {closed_by}",
@@ -868,7 +869,6 @@ def send_resolution_email_sync(response_id: int, record: Dict[str, Any]) -> Dict
 
         e = html.escape
         summary_rows = [
-            ("Reference ID", ticket_ref),
             ("Status", status_label),
             ("Route Name", route),
             ("Fleet / Bus No", f"{fleet} · {vehicle_no}" if vehicle_no and vehicle_no != "—" else fleet),
@@ -911,7 +911,7 @@ def send_resolution_email_sync(response_id: int, record: Dict[str, Any]) -> Dict
         <td style="background:#0f6b3a;padding:22px 26px;">
           <div style="font-size:11px;font-weight:800;color:#bbf7d0;letter-spacing:0.08em;text-transform:uppercase;">Rathinam Global University · Campus Transport</div>
           <div style="font-size:21px;font-weight:800;color:#ffffff;margin-top:4px;">Your Feedback Is Marked {e(status_label)} ✓</div>
-          <div style="font-size:12.5px;color:#dcfce7;margin-top:3px;">Reference {e(ticket_ref)} · Action Taken &amp; Closure Update</div>
+          <div style="font-size:12.5px;color:#dcfce7;margin-top:3px;">Action Taken &amp; Closure Update</div>
         </td>
       </tr>
       <tr>
@@ -941,7 +941,7 @@ def send_resolution_email_sync(response_id: int, record: Dict[str, Any]) -> Dict
       </tr>
       <tr>
         <td style="background:#f8fafc;border-top:1px solid #e2e8f0;padding:13px 26px;text-align:center;font-size:11.5px;color:#64748b;">
-          This is an automated closure notification for feedback ticket {e(ticket_ref)}.
+          This is an automated closure notification for your campus transport feedback.
         </td>
       </tr>
     </table>
@@ -1022,16 +1022,15 @@ def send_hostel_resolution_email_sync(response_id: int, record: Dict[str, Any]) 
         comments = str(record.get("comments") or "").strip()
         from_name = "Rathinam Hostel Team"
 
-        subject = _clean_header(f"Hostel Feedback Completed ({ticket_ref}) - Action Taken Update | Rathinam Hostel", 240)
+        subject = _clean_header("Hostel Feedback Completed - Action Taken Update | Rathinam Hostel", 240)
         plain_body = "\n".join([
             "RATHINAM GROUP OF INSTITUTIONS — HOSTEL FEEDBACK CLOSED",
             "=" * 60,
             f"Hello {student_name},",
             "",
-            f"Your hostel feedback ({ticket_ref}) has been reviewed and marked as {status_label}.",
+            f"Your hostel feedback has been reviewed and marked as {status_label}.",
             "",
             f"Status       : {status_label}",
-            f"Reference ID : {ticket_ref}",
             f"Hostel       : {category} Hostel — {hostel_name}",
             f"Room No      : {room_no}",
             f"Closed By    : {closed_by}",
@@ -1055,7 +1054,6 @@ def send_hostel_resolution_email_sync(response_id: int, record: Dict[str, Any]) 
             f'<tr><td style="padding:8px 12px;border-bottom:1px solid #eef2f7;color:#64748b;font-size:13px;font-weight:600;width:38%;">{e(k)}</td>'
             f'<td style="padding:8px 12px;border-bottom:1px solid #eef2f7;color:#0f172a;font-size:13px;font-weight:700;">{e(str(v))}</td></tr>'
             for k, v in [
-                ("Reference ID", ticket_ref),
                 ("Status", status_label),
                 ("Hostel", f"{category} Hostel — {hostel_name}"),
                 ("Room No", room_no or "—"),
@@ -1072,7 +1070,7 @@ def send_hostel_resolution_email_sync(response_id: int, record: Dict[str, Any]) 
         <td style="background:#0f6b3a;padding:22px 26px;">
           <div style="font-size:11px;font-weight:800;color:#bbf7d0;letter-spacing:0.08em;text-transform:uppercase;">Rathinam Global University · Hostel Welfare</div>
           <div style="font-size:21px;font-weight:800;color:#ffffff;margin-top:4px;">Your Feedback Is Marked {e(status_label)} ✓</div>
-          <div style="font-size:12.5px;color:#dcfce7;margin-top:3px;">Reference {e(ticket_ref)} · Action Taken &amp; Closure Update</div>
+          <div style="font-size:12.5px;color:#dcfce7;margin-top:3px;">Action Taken &amp; Closure Update</div>
         </td>
       </tr>
       <tr>

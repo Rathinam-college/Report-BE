@@ -1576,6 +1576,14 @@ MIGRATION_STEPS = [
             display_order = EXCLUDED.display_order,
             is_active = TRUE;
         """
+    ),
+    (
+        "Hostel Feedback Completion / Resolution Email Status Columns",
+        """
+        ALTER TABLE hostel_feedback_responses ADD COLUMN IF NOT EXISTS resolution_email_status VARCHAR(24) NOT NULL DEFAULT '';
+        ALTER TABLE hostel_feedback_responses ADD COLUMN IF NOT EXISTS resolution_email_sent_at TIMESTAMP;
+        ALTER TABLE hostel_feedback_responses ADD COLUMN IF NOT EXISTS resolution_email_error TEXT NOT NULL DEFAULT '';
+        """
     )
 ]
 

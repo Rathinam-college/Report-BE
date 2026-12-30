@@ -14462,7 +14462,7 @@ def update_transport_feedback_response(
             """
             SELECT id, ticket_ref, fleet, vehicle_no, route, student_name, email,
                    comments, on_time_issue, safe_driving_issue, vehicle_damage_type,
-                   status, admin_note
+                   custom_answers, status, admin_note
             FROM transport_feedback_responses
             WHERE id = %s;
             """,
@@ -14521,29 +14521,48 @@ def update_transport_feedback_response(
                 (new_status, new_note, reviewer, feedback_id),
             )
 
+        # Resolve email robustly (fallback to custom_answers if column empty)
+        ca = existing.get("custom_answers") or {}
+        if isinstance(ca, str):
+            try:
+                ca = json.loads(ca)
+            except Exception:
+                ca = {}
+        student_email = str(existing.get("email") or "").strip()
+        if not student_email and isinstance(ca, dict):
+            student_email = str(ca.get("sys_email") or ca.get("email") or "").strip()
+
         email_queued = False
-        if is_closing and (not was_closed or req.admin_note is not None) and existing.get("email"):
-            email_queued = True
-            background_tasks.add_task(
-                transport_feedback_email.send_resolution_email_bg,
-                feedback_id,
-                {
-                    "ticket_ref": str(existing.get("ticket_ref") or f"TFB-{feedback_id:04d}"),
-                    "student_name": str(existing.get("student_name") or "Student"),
-                    "email": str(existing.get("email") or ""),
-                    "fleet": str(existing.get("fleet") or "University"),
-                    "vehicle_no": str(existing.get("vehicle_no") or ""),
-                    "route": str(existing.get("route") or ""),
-                    "status_label": new_status,
-                    "admin_note": new_note,
-                    "reviewed_by": reviewer,
-                    "closed_at": datetime.now().strftime("%d-%m-%Y %I:%M %p"),
-                    "comments": str(existing.get("comments") or ""),
-                    "on_time_issue": str(existing.get("on_time_issue") or ""),
-                    "safe_driving_issue": str(existing.get("safe_driving_issue") or ""),
-                    "vehicle_damage_type": str(existing.get("vehicle_damage_type") or ""),
-                },
-            )
+        mail_status = ""
+        mail_error = ""
+        if is_closing and (not was_closed or req.admin_note is not None):
+            if student_email:
+                email_queued = True
+                mail_res = transport_feedback_email.send_resolution_email_sync(
+                    feedback_id,
+                    {
+                        "ticket_ref": str(existing.get("ticket_ref") or f"TFB-{feedback_id:04d}"),
+                        "student_name": str(existing.get("student_name") or "Student"),
+                        "email": student_email,
+                        "fleet": str(existing.get("fleet") or "University"),
+                        "vehicle_no": str(existing.get("vehicle_no") or ""),
+                        "route": str(existing.get("route") or ""),
+                        "status_label": new_status,
+                        "admin_note": new_note,
+                        "reviewed_by": reviewer,
+                        "closed_at": datetime.now().strftime("%d-%m-%Y %I:%M %p"),
+                        "comments": str(existing.get("comments") or ""),
+                        "on_time_issue": str(existing.get("on_time_issue") or ""),
+                        "safe_driving_issue": str(existing.get("safe_driving_issue") or ""),
+                        "vehicle_damage_type": str(existing.get("vehicle_damage_type") or ""),
+                    },
+                )
+                mail_status = str(mail_res.get("status") or "")
+                mail_error = str(mail_res.get("error") or "")
+            else:
+                mail_status = "skipped"
+                mail_error = "No student email recorded on this feedback."
+                transport_feedback_email._update_resolution_email_status(feedback_id, "skipped", mail_error)
 
         return {
             "status": "success",
@@ -14552,11 +14571,69 @@ def update_transport_feedback_response(
             "admin_note": new_note,
             "reviewed_by": reviewer,
             "resolution_email_queued": email_queued,
+            "resolution_email_status": mail_status,
+            "resolution_email_error": mail_error,
         }
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/transport/feedback/responses/{feedback_id}/resend-completion-email")
+def resend_transport_completion_email(feedback_id: int, request: Request):
+    """Protected endpoint: manually resend the Completed/Closed email for a transport feedback ticket."""
+    _ensure_transport_feedback_table()
+    existing = db.execute_query(
+        """
+        SELECT id, ticket_ref, fleet, vehicle_no, route, student_name, email,
+               comments, on_time_issue, safe_driving_issue, vehicle_damage_type,
+               custom_answers, status, admin_note, reviewed_by, resolved_at
+        FROM transport_feedback_responses
+        WHERE id = %s;
+        """,
+        (feedback_id,),
+        fetch_all=False,
+    )
+    if not existing:
+        raise HTTPException(status_code=404, detail="Feedback response not found")
+    if str(existing.get("status") or "") not in ("Completed", "Resolved"):
+        raise HTTPException(status_code=400, detail="Only Completed or Resolved feedback can send a completion email.")
+
+    ca = existing.get("custom_answers") or {}
+    if isinstance(ca, str):
+        try:
+            ca = json.loads(ca)
+        except Exception:
+            ca = {}
+    student_email = str(existing.get("email") or "").strip()
+    if not student_email and isinstance(ca, dict):
+        student_email = str(ca.get("sys_email") or ca.get("email") or "").strip()
+
+    res = transport_feedback_email.send_resolution_email_sync(
+        feedback_id,
+        {
+            "ticket_ref": str(existing.get("ticket_ref") or f"TFB-{feedback_id:04d}"),
+            "student_name": str(existing.get("student_name") or "Student"),
+            "email": student_email,
+            "fleet": str(existing.get("fleet") or "University"),
+            "vehicle_no": str(existing.get("vehicle_no") or ""),
+            "route": str(existing.get("route") or ""),
+            "status_label": str(existing.get("status") or "Completed"),
+            "admin_note": str(existing.get("admin_note") or "").strip(),
+            "reviewed_by": str(existing.get("reviewed_by") or "Transport Operations Team"),
+            "closed_at": (existing.get("resolved_at").strftime("%d-%m-%Y %I:%M %p") if existing.get("resolved_at") else datetime.now().strftime("%d-%m-%Y %I:%M %p")),
+            "comments": str(existing.get("comments") or ""),
+            "on_time_issue": str(existing.get("on_time_issue") or ""),
+            "safe_driving_issue": str(existing.get("safe_driving_issue") or ""),
+            "vehicle_damage_type": str(existing.get("vehicle_damage_type") or ""),
+        },
+    )
+    return {
+        "status": "success" if res.get("status") == "sent" else "error",
+        "resolution_email_status": str(res.get("status") or ""),
+        "resolution_email_error": str(res.get("error") or ""),
+    }
 
 
 @app.delete("/api/transport/feedback/responses/{feedback_id}")

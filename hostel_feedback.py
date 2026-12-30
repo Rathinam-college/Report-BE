@@ -161,10 +161,16 @@ def ensure_tables() -> None:
                 admin_note TEXT NOT NULL DEFAULT '',
                 reviewed_by VARCHAR(120) NOT NULL DEFAULT '',
                 resolved_at TIMESTAMP,
+                resolution_email_status VARCHAR(24) NOT NULL DEFAULT '',
+                resolution_email_sent_at TIMESTAMP,
+                resolution_email_error TEXT NOT NULL DEFAULT '',
                 ip_address VARCHAR(64) NOT NULL DEFAULT '',
                 created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+            ALTER TABLE hostel_feedback_responses ADD COLUMN IF NOT EXISTS resolution_email_status VARCHAR(24) NOT NULL DEFAULT '';
+            ALTER TABLE hostel_feedback_responses ADD COLUMN IF NOT EXISTS resolution_email_sent_at TIMESTAMP;
+            ALTER TABLE hostel_feedback_responses ADD COLUMN IF NOT EXISTS resolution_email_error TEXT NOT NULL DEFAULT '';
             CREATE INDEX IF NOT EXISTS idx_hfb_created_at ON hostel_feedback_responses(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_hfb_category ON hostel_feedback_responses(hostel_category);
             CREATE INDEX IF NOT EXISTS idx_hfb_status ON hostel_feedback_responses(status);
@@ -375,6 +381,7 @@ def _query_rows(
                q_cleaning, q_assets, q_electrical, q_water_supply, q_drinking_water,
                q_safety, q_staff_behaviour, q_space_basics, q_maintenance, rating_overall,
                low_score_remarks, comments, status, admin_note, reviewed_by, resolved_at,
+               resolution_email_status, resolution_email_sent_at, resolution_email_error,
                created_at, updated_at
         FROM hostel_feedback_responses
         ORDER BY created_at DESC, id DESC;
@@ -421,6 +428,9 @@ def _query_rows(
             "admin_note": str(r.get("admin_note") or ""),
             "reviewed_by": str(r.get("reviewed_by") or ""),
             "resolved_at": ra.isoformat() if ra else "",
+            "resolution_email_status": str(r.get("resolution_email_status") or ""),
+            "resolution_email_sent_at": r.get("resolution_email_sent_at").isoformat() if r.get("resolution_email_sent_at") else "",
+            "resolution_email_error": str(r.get("resolution_email_error") or ""),
             "created_at": ca.isoformat() if ca else "",
             "updated_at": ua.isoformat() if ua else "",
         }
@@ -558,7 +568,12 @@ def list_hostel_feedback_responses(
 def update_hostel_feedback_response(feedback_id: int, req: HostelFeedbackUpdatePayload, request: Request):
     ensure_tables()
     existing = db.execute_query(
-        "SELECT id, status, admin_note FROM hostel_feedback_responses WHERE id = %s;",
+        """
+        SELECT id, ticket_ref, hostel_category, hostel_name, room_no,
+               student_name, email, comments, status, admin_note
+        FROM hostel_feedback_responses
+        WHERE id = %s;
+        """,
         (feedback_id,),
         fetch_all=False,
     )
@@ -608,7 +623,79 @@ def update_hostel_feedback_response(feedback_id: int, req: HostelFeedbackUpdateP
             (new_status, new_note, reviewer, feedback_id),
         )
 
-    return {"status": "success", "id": feedback_id, "new_status": new_status, "admin_note": new_note, "reviewed_by": reviewer}
+    mail_status = ""
+    mail_error = ""
+    if is_closing and (not was_closed or req.admin_note is not None):
+        import transport_feedback_email
+        mail_res = transport_feedback_email.send_hostel_resolution_email_sync(
+            feedback_id,
+            {
+                "ticket_ref": str(existing.get("ticket_ref") or f"HFB-{feedback_id:04d}"),
+                "student_name": str(existing.get("student_name") or "Student"),
+                "email": str(existing.get("email") or "").strip(),
+                "hostel_category": str(existing.get("hostel_category") or "Hostel"),
+                "hostel_name": str(existing.get("hostel_name") or ""),
+                "room_no": str(existing.get("room_no") or ""),
+                "status_label": new_status,
+                "admin_note": new_note,
+                "reviewed_by": reviewer,
+                "closed_at": datetime.now().strftime("%d-%m-%Y %I:%M %p"),
+                "comments": str(existing.get("comments") or ""),
+            },
+        )
+        mail_status = str(mail_res.get("status") or "")
+        mail_error = str(mail_res.get("error") or "")
+
+    return {
+        "status": "success",
+        "id": feedback_id,
+        "new_status": new_status,
+        "admin_note": new_note,
+        "reviewed_by": reviewer,
+        "resolution_email_status": mail_status,
+        "resolution_email_error": mail_error,
+    }
+
+
+@router.post("/responses/{feedback_id}/resend-completion-email")
+def resend_hostel_completion_email(feedback_id: int):
+    ensure_tables()
+    existing = db.execute_query(
+        """
+        SELECT id, ticket_ref, hostel_category, hostel_name, room_no,
+               student_name, email, comments, status, admin_note, reviewed_by, resolved_at
+        FROM hostel_feedback_responses
+        WHERE id = %s;
+        """,
+        (feedback_id,),
+        fetch_all=False,
+    )
+    if not existing:
+        raise HTTPException(status_code=404, detail="Hostel feedback response not found.")
+    if str(existing.get("status") or "") not in ("Completed", "Resolved"):
+        raise HTTPException(status_code=400, detail="Only Completed or Resolved feedback can send a completion email.")
+    import transport_feedback_email
+    res = transport_feedback_email.send_hostel_resolution_email_sync(
+        feedback_id,
+        {
+            "ticket_ref": str(existing.get("ticket_ref") or f"HFB-{feedback_id:04d}"),
+            "student_name": str(existing.get("student_name") or "Student"),
+            "email": str(existing.get("email") or "").strip(),
+            "hostel_category": str(existing.get("hostel_category") or "Hostel"),
+            "hostel_name": str(existing.get("hostel_name") or ""),
+            "room_no": str(existing.get("room_no") or ""),
+            "status_label": str(existing.get("status") or "Completed"),
+            "admin_note": str(existing.get("admin_note") or "").strip(),
+            "reviewed_by": str(existing.get("reviewed_by") or "Hostel Operations Team"),
+            "closed_at": (existing.get("resolved_at").strftime("%d-%m-%Y %I:%M %p") if existing.get("resolved_at") else datetime.now().strftime("%d-%m-%Y %I:%M %p")),
+            "comments": str(existing.get("comments") or ""),
+        },
+    )
+    return {
+        "status": "success" if res.get("status") == "sent" else "error",
+        "resolution_email_status": str(res.get("status") or ""),
+        "resolution_email_error": str(res.get("error") or ""),
+    }
 
 
 @router.delete("/responses/{feedback_id}")

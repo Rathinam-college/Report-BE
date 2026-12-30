@@ -573,24 +573,27 @@ def _send_via_smtp(
 
     ssl_ctx = ssl.create_default_context()
     attempts: List[Tuple[int, str]] = [(port, enc)]
-    # Retry same settings once on transient drops, and fall back to Gmail SSL (465) if 587 TLS drops.
-    attempts.append((port, enc))
+    # Fall back immediately between Gmail 587/TLS and 465/SSL (many VPS/cloud hosts block one port)
     if host.lower() == "smtp.gmail.com" and port == 587 and enc == "tls":
         attempts.append((465, "ssl"))
+    elif host.lower() == "smtp.gmail.com" and port == 465 and enc == "ssl":
+        attempts.append((587, "tls"))
+    else:
+        attempts.append((port, enc))
 
     last_err: Optional[Exception] = None
     for idx, (try_port, try_enc) in enumerate(attempts):
         if idx > 0:
-            time.sleep(1.2)
+            time.sleep(0.6)
         try:
             if try_enc == "ssl":
-                with smtplib.SMTP_SSL(host, try_port, timeout=25, context=ssl_ctx) as server:
+                with smtplib.SMTP_SSL(host, try_port, timeout=12, context=ssl_ctx) as server:
                     server.ehlo()
                     if username and password:
                         server.login(username, password)
                     server.send_message(msg, to_addrs=recipients)
             else:
-                with smtplib.SMTP(host, try_port, timeout=25) as server:
+                with smtplib.SMTP(host, try_port, timeout=12) as server:
                     server.ehlo()
                     if try_enc == "tls":
                         server.starttls(context=ssl_ctx)
@@ -799,21 +802,24 @@ def _update_resolution_email_status(response_id: int, status: str, err: str = ""
         pass
 
 
-def send_resolution_email_bg(response_id: int, record: Dict[str, Any]) -> None:
-    """Send 'Feedback Completed / Issue Closed' email with admin resolution remark to the student."""
+def send_resolution_email_sync(response_id: int, record: Dict[str, Any]) -> Dict[str, str]:
+    """Synchronously send 'Feedback Completed / Issue Closed' email and return exact {status, error}."""
     try:
         settings = _load_effective_settings()
         if not settings.get("is_enabled"):
-            _update_resolution_email_status(response_id, "disabled")
-            return
+            err = "Email sending is disabled in Admin → Email Settings."
+            _update_resolution_email_status(response_id, "disabled", err)
+            return {"status": "disabled", "error": err}
         if not settings.get("smtp_username") or not settings.get("smtp_password"):
-            _update_resolution_email_status(response_id, "unconfigured", "Configure SMTP settings in Admin → Email Settings.")
-            return
+            err = "SMTP credentials are not configured in Admin → Email Settings."
+            _update_resolution_email_status(response_id, "unconfigured", err)
+            return {"status": "unconfigured", "error": err}
 
         student_email = str(record.get("email") or "").strip()
         if not _is_valid_email(student_email):
-            _update_resolution_email_status(response_id, "skipped", "Invalid or empty student email.")
-            return
+            err = "Invalid or empty student email address."
+            _update_resolution_email_status(response_id, "skipped", err)
+            return {"status": "skipped", "error": err}
 
         ticket_ref = str(record.get("ticket_ref") or f"TFB-{response_id:04d}")
         student_name = str(record.get("student_name") or "Student")
@@ -949,8 +955,157 @@ def send_resolution_email_bg(response_id: int, record: Dict[str, Any]) -> None:
 
         _send_via_smtp(settings, student_email, subject, plain_body, html_body, cc_list=cc_list)
         _update_resolution_email_status(response_id, "sent")
+        return {"status": "sent", "error": ""}
     except Exception as ex:
-        _update_resolution_email_status(response_id, "failed", str(ex))
+        err_txt = str(ex)[:400]
+        _update_resolution_email_status(response_id, "failed", err_txt)
+        return {"status": "failed", "error": err_txt}
+
+
+def send_resolution_email_bg(response_id: int, record: Dict[str, Any]) -> None:
+    """Backward-compatible wrapper that runs send_resolution_email_sync."""
+    send_resolution_email_sync(response_id, record)
+
+
+def _update_hostel_resolution_email_status(response_id: int, status: str, err: str = "") -> None:
+    try:
+        if status == "sent":
+            db.execute_commit(
+                """
+                UPDATE hostel_feedback_responses
+                SET resolution_email_status = 'sent', resolution_email_sent_at = CURRENT_TIMESTAMP, resolution_email_error = ''
+                WHERE id = %s;
+                """,
+                (response_id,),
+            )
+        else:
+            db.execute_commit(
+                """
+                UPDATE hostel_feedback_responses
+                SET resolution_email_status = %s, resolution_email_error = %s
+                WHERE id = %s;
+                """,
+                (status[:24], str(err or "")[:400], response_id),
+            )
+    except Exception:
+        pass
+
+
+def send_hostel_resolution_email_sync(response_id: int, record: Dict[str, Any]) -> Dict[str, str]:
+    """Synchronously send 'Hostel Feedback Completed' email using the shared SMTP configuration."""
+    try:
+        settings = _load_effective_settings()
+        if not settings.get("is_enabled"):
+            err = "Email sending is disabled in Admin → Email Settings."
+            _update_hostel_resolution_email_status(response_id, "disabled", err)
+            return {"status": "disabled", "error": err}
+        if not settings.get("smtp_username") or not settings.get("smtp_password"):
+            err = "SMTP credentials are not configured in Admin → Email Settings."
+            _update_hostel_resolution_email_status(response_id, "unconfigured", err)
+            return {"status": "unconfigured", "error": err}
+
+        student_email = str(record.get("email") or "").strip()
+        if not _is_valid_email(student_email):
+            err = "Invalid or empty student email address."
+            _update_hostel_resolution_email_status(response_id, "skipped", err)
+            return {"status": "skipped", "error": err}
+
+        ticket_ref = str(record.get("ticket_ref") or f"HFB-{response_id:04d}")
+        student_name = str(record.get("student_name") or "Student")
+        category = str(record.get("hostel_category") or "Hostel")
+        hostel_name = str(record.get("hostel_name") or "—")
+        room_no = str(record.get("room_no") or "—")
+        status_label = str(record.get("status_label") or "Completed")
+        resolution_remark = str(record.get("admin_note") or "").strip()
+        closed_by = str(record.get("reviewed_by") or "Hostel Operations Team")
+        closed_at = str(record.get("closed_at") or datetime.now().strftime("%d-%m-%Y %I:%M %p"))
+        comments = str(record.get("comments") or "").strip()
+        from_name = "Rathinam Hostel Team"
+
+        subject = _clean_header(f"Hostel Feedback Completed ({ticket_ref}) - Action Taken Update | Rathinam Hostel", 240)
+        plain_body = "\n".join([
+            "RATHINAM GROUP OF INSTITUTIONS — HOSTEL FEEDBACK CLOSED",
+            "=" * 60,
+            f"Hello {student_name},",
+            "",
+            f"Your hostel feedback ({ticket_ref}) has been reviewed and marked as {status_label}.",
+            "",
+            f"Status       : {status_label}",
+            f"Reference ID : {ticket_ref}",
+            f"Hostel       : {category} Hostel — {hostel_name}",
+            f"Room No      : {room_no}",
+            f"Closed By    : {closed_by}",
+            f"Closed On    : {closed_at}",
+            "",
+            "--- ACTION TAKEN / RESOLUTION REMARK ---",
+            resolution_remark or "Issue addressed and closed by the hostel operations team.",
+            *(["", f"Your Original Suggestion: {comments}"] if comments else []),
+            "",
+            f"Regards,\n{from_name}\nRathinam Global University",
+        ])
+
+        e = html.escape
+        orig_html = (
+            f'<div style="margin-top:14px;padding:11px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;">'
+            f'<div style="font-size:11px;font-weight:800;color:#64748b;text-transform:uppercase;margin-bottom:3px;">Your Original Suggestion</div>'
+            f'<div style="font-size:13px;color:#334155;white-space:pre-wrap;">{e(comments)}</div></div>'
+            if comments else ""
+        )
+        rows_html = "".join(
+            f'<tr><td style="padding:8px 12px;border-bottom:1px solid #eef2f7;color:#64748b;font-size:13px;font-weight:600;width:38%;">{e(k)}</td>'
+            f'<td style="padding:8px 12px;border-bottom:1px solid #eef2f7;color:#0f172a;font-size:13px;font-weight:700;">{e(str(v))}</td></tr>'
+            for k, v in [
+                ("Reference ID", ticket_ref),
+                ("Status", status_label),
+                ("Hostel", f"{category} Hostel — {hostel_name}"),
+                ("Room No", room_no or "—"),
+                ("Closed By", closed_by),
+                ("Closed On", closed_at),
+            ]
+        )
+        html_body = f"""<!doctype html>
+<html>
+  <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+  <body style="margin:0;padding:20px 12px;background:#f0fdf4;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;color:#0f172a;">
+    <table width="100%" cellpadding="0" cellspacing="0" style="max-width:620px;margin:0 auto;background:#ffffff;border-radius:16px;overflow:hidden;border:1px solid #bbf7d0;">
+      <tr>
+        <td style="background:#0f6b3a;padding:22px 26px;">
+          <div style="font-size:11px;font-weight:800;color:#bbf7d0;letter-spacing:0.08em;text-transform:uppercase;">Rathinam Global University · Hostel Welfare</div>
+          <div style="font-size:21px;font-weight:800;color:#ffffff;margin-top:4px;">Your Feedback Is Marked {e(status_label)} ✓</div>
+          <div style="font-size:12.5px;color:#dcfce7;margin-top:3px;">Reference {e(ticket_ref)} · Action Taken &amp; Closure Update</div>
+        </td>
+      </tr>
+      <tr>
+        <td style="padding:24px 26px;">
+          <p style="margin:0 0 10px 0;font-size:14.5px;font-weight:700;color:#0f172a;">Hello {e(student_name)},</p>
+          <p style="margin:0 0 16px 0;font-size:13.5px;color:#334155;line-height:1.6;">
+            Our hostel operations team has reviewed your feedback and marked it as <strong>{e(status_label)}</strong>.
+          </p>
+          <div style="margin-bottom:18px;padding:14px 16px;background:#ecfdf5;border:1.5px solid #86efac;border-left:5px solid #16a34a;border-radius:10px;">
+            <div style="font-size:11px;font-weight:800;color:#0f6b3a;text-transform:uppercase;margin-bottom:5px;">Resolution / Action Taken Remark</div>
+            <div style="font-size:13.5px;color:#0f172a;line-height:1.55;white-space:pre-wrap;font-weight:600;">{e(resolution_remark or 'Issue addressed and closed by the hostel operations team.')}</div>
+          </div>
+          <table width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #e2e8f0;border-radius:10px;border-collapse:separate;overflow:hidden;">{rows_html}</table>
+          {orig_html}
+          <p style="margin:22px 0 0 0;font-size:13px;color:#475569;">Warm regards,<br><strong style="color:#0f6b3a;">{e(from_name)}</strong><br>Rathinam Global University</p>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>"""
+
+        cc_list: List[str] = []
+        raw_cc = str(settings.get("cc_emails") or "").strip()
+        if raw_cc:
+            cc_list = [p.strip() for p in re.split(r"[,;\s]+", raw_cc) if _is_valid_email(p.strip())]
+
+        _send_via_smtp(settings, student_email, subject, plain_body, html_body, cc_list=cc_list)
+        _update_hostel_resolution_email_status(response_id, "sent")
+        return {"status": "sent", "error": ""}
+    except Exception as ex:
+        err_txt = str(ex)[:400]
+        _update_hostel_resolution_email_status(response_id, "failed", err_txt)
+        return {"status": "failed", "error": err_txt}
 
 
 def _update_low_score_alert_status(response_id: int, status: str, err: str = "") -> None:

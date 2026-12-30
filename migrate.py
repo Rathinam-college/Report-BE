@@ -1526,6 +1526,56 @@ MIGRATION_STEPS = [
             ('hostel', '')
         ON CONFLICT (qr_key) DO NOTHING;
         """
+    ),
+    (
+        "Transport Service Feedback Clean Route List (Cab 1-36 without Cab Numbers)",
+        """
+        CREATE TABLE IF NOT EXISTS transport_feedback_routes (
+            id SERIAL PRIMARY KEY,
+            cab_ref VARCHAR(32) NOT NULL DEFAULT '',
+            route_name VARCHAR(255) NOT NULL UNIQUE,
+            display_order INT NOT NULL DEFAULT 1,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        INSERT INTO transport_feedback_routes (cab_ref, route_name, display_order, is_active) VALUES
+            ('Cab 1',  'Saravanampatti – Kurumbapalayam', 1, TRUE),
+            ('Cab 2',  'Avinashi – Kaniyampoondi', 2, TRUE),
+            ('Cab 3',  'Tiruppur Collectorate via Palladam', 3, TRUE),
+            ('Cab 4',  'Palladam', 4, TRUE),
+            ('Cab 5',  'Thudiyalur', 5, TRUE),
+            ('Cab 6',  'Periyanaickenpalayam', 6, TRUE),
+            ('Cab 8',  'Ondipudur', 7, TRUE),
+            ('Cab 9',  'Idayarpalayam', 8, TRUE),
+            ('Cab 10', 'Vadavalli', 9, TRUE),
+            ('Cab 11', 'Ramanathapuram', 10, TRUE),
+            ('Cab 13', 'Vadakkencherry', 11, TRUE),
+            ('Cab 14', 'Perur – Chavadi', 12, TRUE),
+            ('Cab 16', 'Negamam', 13, TRUE),
+            ('Cab 17', 'Alandurai', 14, TRUE),
+            ('Cab 18', 'Avinashi', 15, TRUE),
+            ('Cab 19', 'Nenmara', 16, TRUE),
+            ('Cab 20', 'Vellalore', 17, TRUE),
+            ('Cab 21', 'Udumalpet', 18, TRUE),
+            ('Cab 22', 'Avinashi via Thirumuruganpoondi', 19, TRUE),
+            ('Cab 23', 'Kanuvai', 20, TRUE),
+            ('Cab 24', 'Erisanampatti', 21, TRUE),
+            ('Cab 25', 'Uthukkuli', 22, TRUE),
+            ('Cab 26', 'Tiruppur Old Bus Stand', 23, TRUE),
+            ('Cab 27', 'Udumalpet – Kurichi Kottai', 24, TRUE),
+            ('Cab 28', 'Tiruppur New Bus Stand', 25, TRUE),
+            ('Cab 29', 'Mettupalayam', 26, TRUE),
+            ('Cab 31', 'Anaimalai', 27, TRUE),
+            ('Cab 32', 'Govindhapuram', 28, TRUE),
+            ('Cab 33', 'Boyampalayam – Tiruppur New Bus Stand', 29, TRUE),
+            ('Cab 34', 'Avinashi via Palladam', 30, TRUE),
+            ('Cab 35', 'Mettupalayam – AC Bus', 31, TRUE),
+            ('Cab 36', 'Peelamedu', 32, TRUE)
+        ON CONFLICT (route_name) DO UPDATE SET
+            cab_ref = EXCLUDED.cab_ref,
+            display_order = EXCLUDED.display_order,
+            is_active = TRUE;
+        """
     )
 ]
 

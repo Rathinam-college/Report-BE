@@ -338,9 +338,30 @@ def get_live_form_options_payload() -> Dict[str, Any]:
         else:
             questions.append(item)
 
+    # Clean student-facing Route Name list (NEVER exposes internal cab_ref like 'Cab 1')
+    clean_routes: List[str] = []
+    try:
+        r_rows = db.execute_query(
+            """
+            SELECT route_name
+            FROM transport_feedback_routes
+            WHERE is_active = TRUE
+            ORDER BY display_order ASC, id ASC;
+            """
+        ) or []
+        seen_r = set()
+        for rr in r_rows:
+            rn = str(rr.get("route_name") or "").strip()
+            if rn and rn.lower() not in seen_r:
+                seen_r.add(rn.lower())
+                clean_routes.append(rn)
+    except Exception:
+        clean_routes = []
+
     return {
         "fleets": fleet_names,
         "fleet_items": fleet_objs,
+        "routes": clean_routes,
         "submission_types": ["New Feedback", "Repeated"],
         "vehicles_by_fleet": vehicles_by_fleet,
         "bus_fields": bus_fields,

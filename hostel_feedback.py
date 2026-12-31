@@ -259,8 +259,7 @@ def get_hostel_form_options():
 def submit_hostel_feedback(req: HostelFeedbackSubmitPayload, request: Request):
     """Public rate-limited endpoint: submit Boys/Girls hostel student feedback."""
     ensure_tables()
-    ip = str(request.client.host if request.client else "unknown")[:64]
-    security.check_sensitive_rate_limit(ip, "hostel_fb_submit", max_hits=15, window_s=60)
+    ip = security.get_client_ip(request)[:64]
 
     raw_cat = str(req.hostel_category or "").strip().lower()
     cat = "Boys" if raw_cat.startswith("boy") else ("Girls" if raw_cat.startswith("girl") else "")

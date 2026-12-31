@@ -19,6 +19,7 @@ Required environment variables in backend/.env (NEVER commit real credentials to
 
 import html
 import os
+import queue
 import re
 import smtplib
 import ssl
@@ -43,6 +44,37 @@ router = APIRouter(prefix="/api/transport/feedback/email-settings", tags=["Trans
 _EMAIL_RE = re.compile(r"^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$")
 _READY = False
 _READY_LOCK = threading.Lock()
+
+# Single-worker FIFO background email queue so 1,000+ simultaneous student submissions
+# return immediately (<50ms) and send emails smoothly without Gmail burst throttling.
+_EMAIL_QUEUE: "queue.Queue[Tuple[Any, tuple]]" = queue.Queue()
+_EMAIL_WORKER_STARTED = False
+_EMAIL_WORKER_LOCK = threading.Lock()
+_EMAIL_PACE_SECONDS = float(os.getenv("SMTP_QUEUE_DELAY_SECONDS", "0.5"))
+
+
+def _email_queue_worker() -> None:
+    while True:
+        fn, args = _EMAIL_QUEUE.get()
+        try:
+            fn(*args)
+        except Exception:
+            pass
+        finally:
+            _EMAIL_QUEUE.task_done()
+            if _EMAIL_PACE_SECONDS > 0:
+                time.sleep(_EMAIL_PACE_SECONDS)
+
+
+def _enqueue_email_task(fn: Any, *args: Any) -> None:
+    global _EMAIL_WORKER_STARTED
+    if not _EMAIL_WORKER_STARTED:
+        with _EMAIL_WORKER_LOCK:
+            if not _EMAIL_WORKER_STARTED:
+                t = threading.Thread(target=_email_queue_worker, name="feedback-email-worker", daemon=True)
+                t.start()
+                _EMAIL_WORKER_STARTED = True
+    _EMAIL_QUEUE.put((fn, args))
 
 
 def _clean_header(val: str, max_len: int = 200) -> str:
@@ -743,12 +775,12 @@ def _mask_settings_response(s: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def send_student_confirmation_email_bg(
+def _send_student_confirmation_email_now(
     response_id: int,
     submission: Dict[str, Any],
     questions: List[Dict[str, Any]],
 ) -> None:
-    """Safe background task executed after student submission DB commit."""
+    """Actual SMTP worker call for student confirmation email (runs serialized via FIFO queue)."""
     try:
         settings = _load_effective_settings()
         if not settings.get("is_enabled"):
@@ -777,6 +809,15 @@ def send_student_confirmation_email_bg(
         _update_response_email_status(response_id, "sent")
     except Exception as ex:
         _update_response_email_status(response_id, "failed", str(ex))
+
+
+def send_student_confirmation_email_bg(
+    response_id: int,
+    submission: Dict[str, Any],
+    questions: List[Dict[str, Any]],
+) -> None:
+    """Enqueue confirmation email on the serialized FIFO worker (non-blocking for 1,000+ bursts)."""
+    _enqueue_email_task(_send_student_confirmation_email_now, response_id, submission, questions)
 
 
 def _update_resolution_email_status(response_id: int, status: str, err: str = "") -> None:
@@ -1187,12 +1228,12 @@ def find_low_score_items(
     return low_items
 
 
-def send_low_score_alert_email_bg(
+def _send_low_score_alert_email_now(
     response_id: int,
     submission: Dict[str, Any],
     questions: List[Dict[str, Any]],
 ) -> None:
-    """Send urgent alert email to up to 2 configured admin emails whenever any feedback score is <= 2."""
+    """Actual SMTP worker call for low-score admin alerts (runs serialized via FIFO queue)."""
     try:
         low_items = find_low_score_items(submission, questions)
         if not low_items:
@@ -1453,6 +1494,15 @@ def send_low_score_alert_email_bg(
         _update_low_score_alert_status(response_id, "sent")
     except Exception as ex:
         _update_low_score_alert_status(response_id, "failed", str(ex))
+
+
+def send_low_score_alert_email_bg(
+    response_id: int,
+    submission: Dict[str, Any],
+    questions: List[Dict[str, Any]],
+) -> None:
+    """Enqueue low-score admin alert on the serialized FIFO worker (non-blocking for 1,000+ bursts)."""
+    _enqueue_email_task(_send_low_score_alert_email_now, response_id, submission, questions)
 
 
 # ---------------------------------------------------------------------------

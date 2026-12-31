@@ -1,4 +1,6 @@
 import os
+import threading
+import time
 import psycopg2
 from psycopg2 import pool
 from psycopg2.extras import RealDictCursor
@@ -11,31 +13,46 @@ DB_PORT = int(os.getenv("DB_PORT", "5432"))
 DB_NAME = os.getenv("DB_NAME", "food_operations")
 DB_USER = os.getenv("DB_USER", "postgres")
 DB_PASSWORD = os.getenv("DB_PASSWORD", "postgres")
+DB_POOL_MAX = max(10, int(os.getenv("DB_POOL_MAX", "50")))
 
-# Create connection pool
+# Thread-safe singleton connection pool (prevents "trying to put unkeyed connection" on bursts)
 db_pool = None
+_POOL_LOCK = threading.Lock()
 
 def get_db_pool():
     global db_pool
     if db_pool is None:
-        db_pool = psycopg2.pool.ThreadedConnectionPool(
-            minconn=1,
-            maxconn=30,
-            host=DB_HOST,
-            port=DB_PORT,
-            dbname=DB_NAME,
-            user=DB_USER,
-            password=DB_PASSWORD
-        )
+        with _POOL_LOCK:
+            if db_pool is None:
+                db_pool = psycopg2.pool.ThreadedConnectionPool(
+                    minconn=2,
+                    maxconn=DB_POOL_MAX,
+                    host=DB_HOST,
+                    port=DB_PORT,
+                    dbname=DB_NAME,
+                    user=DB_USER,
+                    password=DB_PASSWORD
+                )
     return db_pool
 
-def get_db_connection():
-    pool = get_db_pool()
-    return pool.getconn()
+def get_db_connection(wait_timeout: float = 15.0):
+    """Borrow a pooled connection, waiting briefly on sudden bursts instead of failing immediately."""
+    p = get_db_pool()
+    deadline = time.monotonic() + wait_timeout
+    while True:
+        try:
+            return p.getconn()
+        except pool.PoolError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.025)
 
 def release_db_connection(conn):
     if db_pool and conn:
-        db_pool.putconn(conn)
+        try:
+            db_pool.putconn(conn)
+        except pool.PoolError:
+            pass
 
 def execute_query(query, params=None, fetch_all=True):
     conn = get_db_connection()

@@ -13783,7 +13783,7 @@ def _tfb_sniff_image_ext(head: bytes) -> Optional[str]:
 async def upload_transport_feedback_damage_image(request: Request, file: UploadFile = File(...)):
     """Public rate-limited upload for vehicle damage photos saved under backend/media/transport/feedback_damage/."""
     ip = security.get_client_ip(request)
-    security.check_sensitive_rate_limit(ip, "tfb_damage_upload", max_hits=15, window_s=60)
+    security.check_sensitive_rate_limit(ip, "tfb_damage_upload", max_hits=2000, window_s=60)
     raw_name = os.path.basename(str(file.filename or ""))
     ext = os.path.splitext(raw_name)[1].lower()
     if ext not in (".jpg", ".jpeg", ".png", ".webp"):
@@ -13826,7 +13826,6 @@ class TransportFeedbackUpdateRequest(BaseModel):
 @app.get("/api/transport/feedback/form-options")
 def get_transport_feedback_form_options(request: Request):
     """Public live configuration from Master tables (fleets, buses, routes, boarding points, questions)."""
-    security.check_sensitive_rate_limit(security.get_client_ip(request), "tfb_options", max_hits=60, window_s=60)
     try:
         return transport_feedback_master.get_live_form_options_payload()
     except Exception as e:
@@ -13837,7 +13836,6 @@ def get_transport_feedback_form_options(request: Request):
 def submit_transport_feedback(req: TransportFeedbackSubmitRequest, request: Request, background_tasks: BackgroundTasks):
     """Public student feedback submission endpoint (validated dynamically against active master questions)."""
     ip = security.get_client_ip(request)
-    security.check_sensitive_rate_limit(ip, "tfb_submit", max_hits=10, window_s=60)
     try:
         _ensure_transport_feedback_table()
         live_cfg = transport_feedback_master.get_live_form_options_payload()
@@ -14147,18 +14145,29 @@ def submit_transport_feedback(req: TransportFeedbackSubmitRequest, request: Requ
             "custom_answers": cleaned_answers,
         }
 
-        background_tasks.add_task(
-            transport_feedback_email.send_student_confirmation_email_bg,
-            new_id,
-            email_submission_payload,
-            active_questions,
-        )
-        if transport_feedback_email.find_low_score_items(email_submission_payload, active_questions):
+        # Send emails ONLY for low-score reviews (1–2 stars):
+        #   1) Confirmation email to the student / reporter
+        #   2) Urgent alert email to the Operations Team (configured alert recipients)
+        # Normal 3–5 star reviews do NOT send emails (protects Gmail daily quota).
+        low_score_items = transport_feedback_email.find_low_score_items(email_submission_payload, active_questions)
+        if low_score_items:
+            background_tasks.add_task(
+                transport_feedback_email.send_student_confirmation_email_bg,
+                new_id,
+                email_submission_payload,
+                active_questions,
+            )
             background_tasks.add_task(
                 transport_feedback_email.send_low_score_alert_email_bg,
                 new_id,
                 email_submission_payload,
                 active_questions,
+            )
+        else:
+            transport_feedback_email._update_response_email_status(
+                new_id,
+                "skipped_high",
+                "Low-score only mode: no email sent because all ratings are 3–5 stars.",
             )
 
         return {
